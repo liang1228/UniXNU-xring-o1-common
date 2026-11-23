@@ -1,0 +1,14 @@
+schema_version = 2
+
+[soc]
+name = "xring-o1"
+description = "Xiaomi XRING O1 (O1 / Franklin1)"
+source_repository = "https://github.com/MiCode/Xiaomi_Kernel_OpenSource"
+source_revision = "99a9aff00a2856f065954672660bd0fe0ad0a064"
+
+[components]
+include = ["ArmCpu", "ArmDTPlatform"]
+
+[kernel]
+config_fragments = ["soc:configs/xring-o1.config"]
+patch_series = ["soc:patches/xnu/series"]

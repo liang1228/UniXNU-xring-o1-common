@@ -1,0 +1,228 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * Shared Xiaomi XRING O1 (O1 / Franklin1) hardware description for UniXNU Format 2.
+ *
+ * Source baseline: MiCode/Xiaomi_Kernel_OpenSource branch violin-v-oss
+ * commit 99a9aff00a2856f065954672660bd0fe0ad0a064 (xring-dts/O1/soc/).
+ * Note: vendor reference is Linux 6.6.30 (Android V); unimplemented peripherals
+ * remain disabled until XRING O1 Darwin drivers and live device captures arrive.
+ */
+
+/ {
+    #address-cells = <2>;
+    #size-cells = <2>;
+    interrupt-parent = <&gic>;
+
+    cpus {
+        #address-cells = <2>;
+        #size-cells = <0>;
+        /*
+         * 38.4 MHz timebase per xring_o1_timer.dtsi and UniXNU-dijun ArmCpu.cpp.
+         * Pending hardware verification of cntfrq_el0 on violin.
+         */
+        timebase-frequency = <38400000>;
+
+        /* Cluster 0 (2 cores, capacity-dmips-mhz = 362) */
+        cpu0: cpu@0 {
+            device_type = "cpu";
+            compatible = "arm,armv8";
+            enable-method = "psci";
+            reg = <0x0 0x0>;
+            status = "okay";
+        };
+
+        cpu1: cpu@100 {
+            device_type = "cpu";
+            compatible = "arm,armv8";
+            enable-method = "psci";
+            reg = <0x0 0x100>;
+            status = "okay";
+        };
+
+        /* Cluster 1 (2 cores, capacity-dmips-mhz = 532) */
+        cpu2: cpu@200 {
+            device_type = "cpu";
+            compatible = "arm,armv8";
+            enable-method = "psci";
+            reg = <0x0 0x200>;
+            status = "okay";
+        };
+
+        cpu3: cpu@300 {
+            device_type = "cpu";
+            compatible = "arm,armv8";
+            enable-method = "psci";
+            reg = <0x0 0x300>;
+            status = "okay";
+        };
+
+        /* Cluster 2 (4 cores, capacity-dmips-mhz = 532) */
+        cpu4: cpu@400 {
+            device_type = "cpu";
+            compatible = "arm,armv8";
+            enable-method = "psci";
+            reg = <0x0 0x400>;
+            status = "okay";
+        };
+
+        cpu5: cpu@500 {
+            device_type = "cpu";
+            compatible = "arm,armv8";
+            enable-method = "psci";
+            reg = <0x0 0x500>;
+            status = "okay";
+        };
+
+        cpu6: cpu@600 {
+            device_type = "cpu";
+            compatible = "arm,armv8";
+            enable-method = "psci";
+            reg = <0x0 0x600>;
+            status = "okay";
+        };
+
+        cpu7: cpu@700 {
+            device_type = "cpu";
+            compatible = "arm,armv8";
+            enable-method = "psci";
+            reg = <0x0 0x700>;
+            status = "okay";
+        };
+
+        /* Cluster 3 (2 cores, capacity-dmips-mhz = 558) */
+        cpu8: cpu@800 {
+            device_type = "cpu";
+            compatible = "arm,armv8";
+            enable-method = "psci";
+            reg = <0x0 0x800>;
+            status = "okay";
+        };
+
+        cpu9: cpu@900 {
+            device_type = "cpu";
+            compatible = "arm,armv8";
+            enable-method = "psci";
+            reg = <0x0 0x900>;
+            status = "okay";
+        };
+    };
+
+    psci {
+        compatible = "arm,psci-1.0";
+        method = "smc";
+    };
+
+    timer {
+        compatible = "arm,armv8-timer";
+        interrupt-parent = <&gic>;
+        /* PPIs 13, 14, 11, 10 (active low level; raw 3-cell GICv3 specifiers) */
+        interrupts = <1 13 0x8>,
+                     <1 14 0x8>,
+                     <1 11 0x8>,
+                     <1 10 0x8>;
+    };
+
+    soc {
+        compatible = "simple-bus";
+        #address-cells = <2>;
+        #size-cells = <2>;
+        ranges;
+
+        gic: interrupt-controller@ebc00000 {
+            compatible = "arm,gic-v3";
+            unixnu,adt-name = "intc";
+            #interrupt-cells = <3>;
+            #address-cells = <0>;
+            interrupt-controller;
+            redistributor-stride = <0x0 0x40000>;
+            reg = <0x0 0xebc00000 0x0 0x10000>,
+                  <0x0 0xebc80000 0x0 0x280000>;
+            status = "okay";
+        };
+
+        gic_its: msi-controller@ebc40000 {
+            compatible = "arm,gic-v3-its";
+            msi-controller;
+            #msi-cells = <1>;
+            reg = <0x0 0xebc40000 0x0 0x20000>;
+            status = "disabled";
+        };
+
+        dwuart3: serial@ec118000 {
+            compatible = "xring,dw-apb-uart", "snps,dw-apb-uart";
+            reg = <0x0 0xec118000 0x0 0x1000>;
+            reg-shift = <2>;
+            reg-io-width = <4>;
+            interrupts = <0 144 4>;
+            status = "disabled";
+        };
+
+        dwuart6: serial@ec11a000 {
+            compatible = "xring,dw-apb-uart", "snps,dw-apb-uart";
+            reg = <0x0 0xec11a000 0x0 0x1000>;
+            reg-shift = <2>;
+            reg-io-width = <4>;
+            interrupts = <0 146 4>;
+            status = "disabled";
+        };
+
+        ufs: ufshc@e1a40000 {
+            compatible = "xring,ufs";
+            unixnu,adt-name = "ufshc";
+            reg = <0x0 0xe1a40000 0x0 0x3000>,
+                  <0x0 0xe1a43000 0x0 0x400>,
+                  <0x0 0xe1a44000 0x0 0x1000>,
+                  <0x0 0xe1a50000 0x0 0x1000>,
+                  <0x0 0xe1a00000 0x0 0x40000>;
+            reg-names = "ufs_ctrl_mem", "mcq", "mcq_sqd", "ufs_sctrl_mem", "ufs_mphy_mem";
+            interrupts = <0 43 4>,
+                         <0 46 4>;
+            status = "disabled";
+        };
+
+        /* XRING O1 uses ARM SMMUv3; incompatible with UniXNU ArmSmmu4K (SMMUv2). */
+        media1_smmu: iommu@e7800000 {
+            compatible = "arm,smmu-v3";
+            reg = <0x0 0xe7800000 0x0 0x20000>;
+            interrupts = <0 0xdb 4>,
+                         <0 0xdc 4>,
+                         <0 0xdd 4>;
+            interrupt-names = "eventq", "cmdq-sync", "gerror";
+            #iommu-cells = <2>;
+            status = "disabled";
+        };
+
+        media2_smmu: iommu@e5400000 {
+            compatible = "arm,smmu-v3";
+            reg = <0x0 0xe5400000 0x0 0x20000>;
+            interrupts = <0 0x128 4>,
+                         <0 0x129 4>,
+                         <0 0x12a 4>;
+            interrupt-names = "eventq", "cmdq-sync", "gerror";
+            #iommu-cells = <2>;
+            status = "disabled";
+        };
+
+        npu_smmu: iommu@e9400000 {
+            compatible = "arm,smmu-v3";
+            reg = <0x0 0xe9400000 0x0 0x200000>;
+            interrupts = <0 0xcd 4>,
+                         <0 0xce 4>,
+                         <0 0xcf 4>;
+            interrupt-names = "eventq", "cmdq-sync", "gerror";
+            #iommu-cells = <2>;
+            status = "disabled";
+        };
+
+        /* Mali Immortalis-G925 (avalon_r49p1); vendor DTS uses legacy arm,mali-midgard. */
+        gpu: gpu@e9f80000 {
+            compatible = "arm,mali-midgard";
+            reg = <0x0 0xe9f80000 0x0 0x1000000>;
+            interrupts = <0 0x1b6 4>,
+                         <0 0x1b7 4>,
+                         <0 0x1b8 4>;
+            interrupt-names = "JOB", "MMU", "GPU";
+            status = "disabled";
+        };
+    };
+};
