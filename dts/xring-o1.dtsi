@@ -182,6 +182,76 @@
             status = "disabled";
         };
 
+        /* Non-secure peripheral CRG (verified live 0-trap in Stage-7A). */
+        peri_crg: clock-controller@ec001000 {
+            compatible = "xring,o1-peri-crg";
+            unixnu,adt-name = "peri-crg";
+            reg = <0x0 0xec001000 0x0 0x1000>;
+            status = "disabled";
+        };
+
+        /* All 6 XRING O1 custom DW APB GPIO banks (verified live 0-trap VER=0x3231352a in Stage-7A). */
+        gpio0: gpio@e000c000 {
+            compatible = "xring,dw-apb-gpio";
+            unixnu,adt-name = "gpio0";
+            reg = <0x0 0xe000c000 0x0 0x80>;
+            status = "disabled";
+        };
+
+        gpio1: gpio@e000c080 {
+            compatible = "xring,dw-apb-gpio";
+            unixnu,adt-name = "gpio1";
+            reg = <0x0 0xe000c080 0x0 0x80>;
+            status = "disabled";
+        };
+
+        gpio2: gpio@e000c100 {
+            compatible = "xring,dw-apb-gpio";
+            unixnu,adt-name = "gpio2";
+            reg = <0x0 0xe000c100 0x0 0x80>;
+            status = "disabled";
+        };
+
+        gpio3: gpio@ec128000 {
+            compatible = "xring,dw-apb-gpio";
+            unixnu,adt-name = "gpio3";
+            reg = <0x0 0xec128000 0x0 0x80>;
+            status = "disabled";
+        };
+
+        gpio4: gpio@ec128080 {
+            compatible = "xring,dw-apb-gpio";
+            unixnu,adt-name = "gpio4";
+            reg = <0x0 0xec128080 0x0 0x80>;
+            status = "disabled";
+        };
+
+        gpio5: gpio@ec128100 {
+            compatible = "xring,dw-apb-gpio";
+            unixnu,adt-name = "gpio5";
+            reg = <0x0 0xec128100 0x0 0x80>;
+            status = "disabled";
+        };
+
+        /* Non-secure DW APB I2C controllers for dual KTZ8866A backlight (400 kHz). */
+        i2c3: i2c@ec103000 {
+            compatible = "xring,dw-apb-i2c", "snps,designware-i2c";
+            unixnu,adt-name = "i2c3";
+            reg = <0x0 0xec103000 0x0 0x1000>;
+            clock-frequency = <400000>;
+            interrupts = <0 130 4>;
+            status = "disabled";
+        };
+
+        i2c11: i2c@ec10b000 {
+            compatible = "xring,dw-apb-i2c", "snps,designware-i2c";
+            unixnu,adt-name = "i2c11";
+            reg = <0x0 0xec10b000 0x0 0x1000>;
+            clock-frequency = <400000>;
+            interrupts = <0 139 4>;
+            status = "disabled";
+        };
+
         /* XRING O1 uses ARM SMMUv3; incompatible with UniXNU ArmSmmu4K (SMMUv2). */
         media1_smmu: iommu@e7800000 {
             compatible = "arm,smmu-v3";
