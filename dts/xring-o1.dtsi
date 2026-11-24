@@ -3,9 +3,10 @@
  * Shared Xiaomi XRING O1 (O1 / Franklin1) hardware description for UniXNU Format 2.
  *
  * Source baseline: MiCode/Xiaomi_Kernel_OpenSource branch violin-v-oss
- * commit 99a9aff00a2856f065954672660bd0fe0ad0a064 (xring-dts/O1/soc/).
- * Note: vendor reference is Linux 6.6.30 (Android V); unimplemented peripherals
- * remain disabled until XRING O1 Darwin drivers and live device captures arrive.
+ * commit 99a9aff00a2856f065954672660bd0fe0ad0a064 (xring-dts/O1/soc/), reconciled
+ * with 2026-11-24 live running-fdt.dtb (SHA-256 1c13390e68bee6d7eff86c7a4bd2ae29fd189971df0290cdc855e5c52c9ebbe8,
+ * Android 17 / Linux 6.18.21 / OS4.0.6.0.XOTCNXM) on Xiaomi Pad 7S Pro (violin).
+ * Unimplemented peripherals remain disabled until XRING O1 Darwin drivers exist.
  */
 
 / {
@@ -17,12 +18,13 @@
         #address-cells = <2>;
         #size-cells = <0>;
         /*
-         * 38.4 MHz timebase per xring_o1_timer.dtsi and UniXNU-dijun ArmCpu.cpp.
-         * Pending hardware verification of cntfrq_el0 on violin.
+         * Live CNTFRQ_EL0 = 38400000 Hz verified on all 10 CPUs (2026-11-24);
+         * live Linux FDT omits /cpus timebase-frequency, kept here for UniXNU devicetree.py.
+         * All 10 CPUs report ID_AA64ISAR2_EL1 APA3=5 GPA3=1 (FEAT_PACQARMA3 + FEAT_PAuth2 + FEAT_FPAC).
          */
         timebase-frequency = <38400000>;
 
-        /* Cluster 0 (2 cores, capacity-dmips-mhz = 362) */
+        /* Cluster 0 (2 cores, MIDR 0x410fd801 Cortex-A520 r0p1, capacity-dmips-mhz = 362) */
         cpu0: cpu@0 {
             device_type = "cpu";
             compatible = "arm,armv8";
@@ -39,7 +41,7 @@
             status = "okay";
         };
 
-        /* Cluster 1 (2 cores, capacity-dmips-mhz = 532) */
+        /* Cluster 1 (2 cores, MIDR 0x410fd871 Cortex-A725 r0p1, capacity-dmips-mhz = 532) */
         cpu2: cpu@200 {
             device_type = "cpu";
             compatible = "arm,armv8";
@@ -56,7 +58,7 @@
             status = "okay";
         };
 
-        /* Cluster 2 (4 cores, capacity-dmips-mhz = 532) */
+        /* Cluster 2 (4 cores, MIDR 0x410fd871 Cortex-A725 r0p1, capacity-dmips-mhz = 532) */
         cpu4: cpu@400 {
             device_type = "cpu";
             compatible = "arm,armv8";
@@ -89,7 +91,7 @@
             status = "okay";
         };
 
-        /* Cluster 3 (2 cores, capacity-dmips-mhz = 558) */
+        /* Cluster 3 (2 cores, MIDR 0x410fd851 Cortex-X925 r0p1, capacity-dmips-mhz = 558) */
         cpu8: cpu@800 {
             device_type = "cpu";
             compatible = "arm,armv8";
@@ -169,12 +171,12 @@
         ufs: ufshc@e1a40000 {
             compatible = "xring,ufs";
             unixnu,adt-name = "ufshc";
+            /* Reconciled with 2026-11-24 live running-fdt & /proc/iomem (mcq spans 0x3000). */
             reg = <0x0 0xe1a40000 0x0 0x3000>,
-                  <0x0 0xe1a43000 0x0 0x400>,
-                  <0x0 0xe1a44000 0x0 0x1000>,
+                  <0x0 0xe1a43000 0x0 0x3000>,
                   <0x0 0xe1a50000 0x0 0x1000>,
                   <0x0 0xe1a00000 0x0 0x40000>;
-            reg-names = "ufs_ctrl_mem", "mcq", "mcq_sqd", "ufs_sctrl_mem", "ufs_mphy_mem";
+            reg-names = "ufs_ctrl_mem", "mcq", "ufs_sctrl_mem", "ufs_mphy_mem";
             interrupts = <0 43 4>,
                          <0 46 4>;
             status = "disabled";

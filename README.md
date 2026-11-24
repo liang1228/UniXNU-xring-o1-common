@@ -27,6 +27,6 @@ Run from the sibling `UniXNU` checkout using a board repository such as `../UniX
 
 ## Status & Limits
 
-- Initial scaffolding verified statically against `violin-v-oss` (`99a9aff00a2856f065954672660bd0fe0ad0a064`).
-- `cntfrq_el0 == 38400000`, EL2 (`XHEE`) PAC/PAuth register trapping across all 10 cores, and peripheral bring-up remain unverified on `violin` hardware.
-- Verified devices: none yet (`violin` is in `planned` / host-scaffold bring-up).
+- Static DTSI reconciled on 2026-11-24 against live `violin` hardware captures (`CNTFRQ_EL0 = 38400000` Hz across all 10 CPUs, MIDRs `0xd80` / `0xd87` / `0xd85`, `ID_AA64ISAR2_EL1` `APA3=5` `GPA3=1` QARMA3 PAuth/FPAC, EL0 `PACIA`/`AUTIA`/`PACGA` 10/10 non-trapping, and live `dwc_ufs@e1a40000` `mcq` `0x3000` range).
+- Direct EL1 PAC key register (`AP*Key`) writes after exiting Android/Linux/XHEE under custom UEFI/XNU, as well as O1 XNU timer bridge & peripheral drivers, remain unverified on hardware.
+- Verified devices: none yet (`violin` is in `planned` / host-validated bring-up).
