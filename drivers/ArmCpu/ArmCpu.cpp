@@ -17,6 +17,7 @@ extern "C" void kprintf (const char *fmt, ...);
 // Kernel-internal entries used for secondary CPU startup (Darwin 23 osfmk).
 extern "C" vm_offset_t ml_static_vtop (vm_offset_t);
 extern "C" char LowResetVectorBase[], LowResetVectorEnd[], ResetHandlerData[], const_boot_args[];
+extern "C" uint64_t cpu_ttep;
 extern "C" kern_return_t processor_start (processor_t);
 extern "C" kern_return_t kernel_thread_start (void (*) (void *, wait_result_t), void *, thread_t *);
 extern "C" void thread_deallocate (thread_t);
@@ -798,7 +799,7 @@ static int64_t psciCall (bool hvc, uint64_t function, uint64_t a, uint64_t b, ui
 void ArmCpu::startThread (void *argument, wait_result_t)
 {
   ArmCpu *self = static_cast<ArmCpu *> (argument);
-  armcpu_smp_step[self->logicalId] = 3;
+  if (armcpu_smp_step[self->logicalId] < 3) { armcpu_smp_step[self->logicalId] = 3; }
   // Kernels that leave the start to the driver block here until the new core reaches the scheduler; a core that never arrives only
   // stalls this helper thread. Kernels that start a core when it registers return at once.
   processor_start (self->machProcessor);
@@ -846,7 +847,11 @@ void ArmCpu::initCPU (bool boot)
     enableCPUTimeBase (true);
     setCPUState (kIOCPUStateRunning);
     armcpu_smp_step[logicalId] = 7;
-    if (boot) { armcpu_smp_running = armcpu_smp_running + 1; }
+    if (boot) {
+      uint32_t running = __atomic_add_fetch (&armcpu_smp_running, 1U, __ATOMIC_ACQ_REL);
+      kprintf ("ArmCpu: secondary cpu%u online mpidr=0x%x running=%u\n",
+               logicalId, armcpu_smp_seen_mpidr[logicalId], running);
+    }
     // XNU clears SIGPdisabled for a core the first time that core takes an IPI, and cpu_signal() silently skips a core until then; Apple's
     // CPU driver provokes it with a self-IPI from initCPU (osfmk/kern/machine.c, processor_up).
     // Back from platform sleep the self-IPI is sent whatever armcpu-self-ipi says: processor_cpu_reinit waits for it.
@@ -1360,9 +1365,15 @@ kern_return_t ArmCpu::startCPU (vm_offset_t, vm_offset_t)
   cleanToMemory (LowResetVectorBase, 0x10000);   // reset vector, start_cpu and the code up to the MMU enable
   cleanToMemory (ResetHandlerData, 0x1000);
   cleanToMemory (const_boot_args, 0x1000);
+  cleanToMemory (&cpu_ttep, sizeof (cpu_ttep));
   armcpu_smp_step[logicalId] = 4;
   int64_t result = psciCall (hvc, 0xc4000003ULL, affinity & 0xff00ffffffULL, entry, 0);
   armcpu_smp_psci_rc[logicalId] = static_cast<int32_t> (result);
+  if (result != 0) {
+    kprintf ("ArmCpu: PSCI CPU_ON failed cpu%u aff=0x%llx entry=0x%llx rc=%lld\n",
+             logicalId, (unsigned long long)(affinity & 0xff00ffffffULL),
+             (unsigned long long)entry, (long long)result);
+  }
   return result == 0 ? KERN_SUCCESS : KERN_FAILURE;
 }
 
