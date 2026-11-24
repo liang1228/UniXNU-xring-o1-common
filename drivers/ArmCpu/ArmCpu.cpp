@@ -466,17 +466,29 @@ bool ArmCpu::mapGic (void)
 bool ArmCpu::initDistributor (void)
 {
   if (gicArch == 4) {
-    // XRING O1 GIC-700 (GICv4.1): EL3 owns GICD_CTLR and SPI security groups.
+    // XRING O1 GIC-700 (GICv4.1): EL3 owns Secure SPI groups, but UEFI ArmGicV3Dxe
+    // calls ArmGicDisableDistributor() on ExitBootServices(), clearing EnableGrp1NS
+    // (0x12 -> 0x10). Re-enable EnableGrp1NS/ARE_NS from NS EL1 without clearing
+    // Secure/EL3 configuration.
     if (!waitClear (dist, 0, 1U << 31)) {
       kprintf ("ArmCpu: GICv4 distributor RWP timeout\n");
       return false;
     }
-    const uint32_t ctl = read32 (dist, 0);
-    const uint32_t enable = (ctl & ((1U << 6) | (1U << 4))) != 0 ? 2U : 1U;
-    kprintf ("ArmCpu: GICv4 distributor preserved ctl=0x%x typer=0x%x iidr=0x%x\n",
-             ctl, read32 (dist, 4), read32 (dist, 8));
-    if ((ctl & enable) == 0) {
-      kprintf ("ArmCpu: GICv4 distributor not enabled by EL3 (ctl=0x%x)\n", ctl);
+    const uint32_t ctlBefore = read32 (dist, 0);
+    const uint32_t wantBits = (ctlBefore & (1U << 4)) != 0 ? 0x2U : 0x12U;
+    if ((ctlBefore & 0x2U) == 0 || (ctlBefore & 0x10U) == 0) {
+      write32 (dist, 0, ctlBefore | wantBits);
+      __asm__ volatile ("dsb sy" ::: "memory");
+      if (!waitClear (dist, 0, 1U << 31)) {
+        kprintf ("ArmCpu: GICv4 distributor enable RWP timeout (ctl=0x%x)\n", read32 (dist, 0));
+        return false;
+      }
+    }
+    const uint32_t ctlAfter = read32 (dist, 0);
+    kprintf ("ArmCpu: GICv4 distributor ready ctl=0x%x->0x%x typer=0x%x iidr=0x%x\n",
+             ctlBefore, ctlAfter, read32 (dist, 4), read32 (dist, 8));
+    if ((ctlAfter & 0x3U) == 0) {
+      kprintf ("ArmCpu: GICv4 distributor remained disabled (ctl=0x%x)\n", ctlAfter);
       return false;
     }
     return true;
@@ -525,8 +537,10 @@ bool ArmCpu::wakeRedistributor (bool local)
       if (!waitClear (redist, 0x14, 4)) { return false; }
     }
     uintptr_t sgi = redist + 0x10000;
-    // Preserve EL3-owned IGROUPR0/IGRPMODR0 on GIC-700; only mask/prioritize our SGI0/PPI27.
-    write32 (sgi, 0x180, kSgiPpiEnable);
+    // Preserve EL3-owned IGROUPR0/IGRPMODR0 on GIC-700; disable/clear all NS SGIs/PPIs
+    // (Secure-owned bits are RAZ/WI by architecture) so stale UEFI timer PPIs cannot fire.
+    write32 (sgi, 0x180, 0xffffffff);
+    write32 (sgi, 0x280, 0xffffffff);
     __asm__ volatile ("dsb sy" ::: "memory");
     if (!waitClear (redist, 0, 8)) { return false; }
     write8 (sgi, 0x400 + 0, 0x80);
@@ -583,6 +597,12 @@ void ArmCpu::enableGic (void)
     __asm__ volatile ("dsb sy" ::: "memory");
     if (gGicArch == 4) {
       (void)waitClear (redist, 0, 8);
+      uint32_t ctl = read32 (dist, 0);
+      if ((ctl & 0x2U) == 0) {
+        write32 (dist, 0, ctl | 0x12U);
+        __asm__ volatile ("dsb sy" ::: "memory");
+        (void)waitClear (dist, 0, 1U << 31);
+      }
     } else {
       write32 (dist, 0, read32 (dist, 0) | 0x12U);
     }
@@ -602,8 +622,8 @@ void ArmCpu::enableGic (void)
     armcpu_gic_boot[5] = static_cast<uint32_t> (pmr);
     armcpu_gic_boot[6] = static_cast<uint32_t> (ig);
     armcpu_gic_boot[7] = static_cast<uint32_t> (sre);
-    kprintf ("ArmCpu: GICv%u enabled splitEoi=%d dist_ctlr=0x%x isenabler0=0x%x pmr=0x%x igrpen1=0x%x sre=0x%x\n",
-             gGicArch, splitEoi ? 1 : 0, armcpu_gic_boot[2], armcpu_gic_boot[1],
+    kprintf ("ArmCpu: GICv%u enabled splitEoi=%d dist_ctlr=0x%x igroupr0=0x%x isenabler0=0x%x pmr=0x%x igrpen1=0x%x sre=0x%x\n",
+             gGicArch, splitEoi ? 1 : 0, armcpu_gic_boot[2], armcpu_gic_boot[0], armcpu_gic_boot[1],
              armcpu_gic_boot[5], armcpu_gic_boot[6], armcpu_gic_boot[7]);
   }
   armcpu_gic_ready = 1;
@@ -651,7 +671,10 @@ bool ArmCpu::start (IOService *provider)
     uint64_t bootMpidr;
     __asm__ volatile ("mrs %0, mpidr_el1" : "=r" (bootMpidr));
     armcpu_boot_mpidr = static_cast<uint32_t> (bootMpidr);
-    if ((!skipGic && !prepareGic ()) || !IOCPU::start (provider)) { return false; }
+    if (!skipGic && !prepareGic ()) {
+      panic ("ArmCpu: prepareGic failed on boot CPU (gicArch=%u mpidr=0x%x)", gicArch, armcpu_boot_mpidr);
+    }
+    if (!IOCPU::start (provider)) { return false; }
     // Platform sleep: the hook goes in only with the switch on and a PSCI conduit to turn cores off; otherwise ml_arm_sleep keeps its
     // own path and the system keeps its sleep-disabled default.
     unsigned sleep = 0;
