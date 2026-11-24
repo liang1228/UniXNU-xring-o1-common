@@ -24,6 +24,9 @@ extern "C" void thread_deallocate (thread_t);
 extern "C" thread_t current_thread (void);
 extern "C" kern_return_t thread_terminate (thread_t);
 
+#define ARMCPU_SMP_SLOTS 16
+#define ARMCPU_SMP_MASK  15U
+
 extern "C" {
 volatile uint32_t armcpu_registered = 0;
 volatile uint32_t armcpu_gic_ready = 0;
@@ -34,8 +37,8 @@ volatile uint64_t armcpu_ipi_selftest_sent = 0;
 // Boot core's own GIC registers read back once after enabling (own frame, the same one just written): 0 IGROUPR0, 1 ISENABLER0, 2 GICD_CTLR,
 // 3 GICD_TYPER, 4 IGRPMODR0, 5 ICC_PMR_EL1, 6 ICC_IGRPEN1_EL1, 7 ICC_SRE_EL1.
 volatile uint32_t armcpu_gic_boot[8];
-volatile uint32_t armcpu_core_timer[8], armcpu_core_sgi[8];   // per logical core: architectural timer interrupts and SGI 0 taken
-static bool gSpiIpi = false;                // boot-arg armcpu-spi-ipi=1: IPIs are software-pended SPIs 1008+core routed to that core (ICC_SGI1R_EL1 generates nothing on this board)
+volatile uint32_t armcpu_core_timer[ARMCPU_SMP_SLOTS], armcpu_core_sgi[ARMCPU_SMP_SLOTS];   // per logical core: architectural timer interrupts and SGI 0 taken
+static bool gSpiIpi = false;                // boot-arg armcpu-spi-ipi=1: IPIs are software-pended SPIs 1000+core routed to that core (ICC_SGI1R_EL1 generates nothing on this board)
 static bool gSelfIpi = false;               // boot-arg armcpu-self-ipi=1: every core sends itself SGI 0 from initCPU
 volatile uint32_t armcpu_irq_phase = 0,armcpu_irq_id = 1023;
 // IRQ drains (ArmCpu::interrupt takes interrupts until none is pending) that took more than 128, and the most one took. A burst
@@ -47,10 +50,10 @@ volatile uint32_t armcpu_quiesce_calls = 0,armcpu_halt_calls = 0;
 // Secondary-CPU bring-up evidence (smp=1). Step values: 1 nub started, 2 registered, 3 start thread running,
 // 4 PSCI CPU_ON issued, 5 entered initCPU on the new core, 6 GIC redistributor ready, 7 running.
 volatile uint32_t armcpu_smp_requested = 0, armcpu_smp_running = 0, armcpu_smp_conduit = 0;
-volatile uint32_t armcpu_smp_step[8], armcpu_smp_mpidr[8], armcpu_smp_seen_mpidr[8], armcpu_smp_fail[8], armcpu_boot_mpidr = 0;
+volatile uint32_t armcpu_smp_step[ARMCPU_SMP_SLOTS], armcpu_smp_mpidr[ARMCPU_SMP_SLOTS], armcpu_smp_seen_mpidr[ARMCPU_SMP_SLOTS], armcpu_smp_fail[ARMCPU_SMP_SLOTS], armcpu_boot_mpidr = 0;
 // System registers seen on each secondary core at initCPU entry: CurrentEL, SCTLR_EL1, TCR_EL1, MAIR_EL1 (low words), MIDR_EL1.
-volatile uint32_t armcpu_smp_sys[8][5], armcpu_boot_sys[5];
-volatile int32_t armcpu_smp_psci_rc[8];
+volatile uint32_t armcpu_smp_sys[ARMCPU_SMP_SLOTS][5], armcpu_boot_sys[5];
+volatile int32_t armcpu_smp_psci_rc[ARMCPU_SMP_SLOTS];
 // 1 once the scheduler was told that every core is registered and started (ml_cpu_init_completed, boot-arg armcpu-edge=1). Until then
 // it keeps its start-up state: no thread moves between the clusters.
 volatile uint32_t armcpu_cpu_init_completed = 0;
@@ -67,8 +70,6 @@ volatile int32_t armcpu_sleep_last_cpu_off_rc = 0;
 extern "C" void (*arm64_platform_sleep_hook) (boolean_t boot_cpu) __attribute__((weak_import));
 extern "C" void ml_arm_sleep (void) __attribute__ ((noreturn));
 extern "C" boolean_t ml_is_quiescing (void);
-
-#define ARMCPU_SMP_SLOTS 8
 
 // Wake and idle statistics of one logical core, on cache lines of its own: the core writes them on every interrupt and every IPI it
 // sends. The counts are always kept. The times need boot-arg diag=1: the kernel then calls idleNotify around every WFI and each IPI
@@ -165,7 +166,7 @@ OSDefineMetaClassAndStructors (ArmCpu, IOCPU)
 // Redistributor ISENABLER0: the kernel's SGI 0 and virtual timer PPI 27.
 static const uint32_t kSgiPpiEnable = 1U | (1U << 27);
 
-static const uint32_t kIpiSpiBase = 1008;   // INTIDs 1008..1015 stand for 'IPI to logical core 0..7'
+static const uint32_t kIpiSpiBase = 1000;   // INTIDs 1000..1015 stand for 'IPI to logical core 0..15'
 
 // Device registers. The hypervisor traps and emulates the GIC, and it can decode only a single load or store of one register without
 // writeback; any other form (a post-indexed load the compiler picks for a loop over a register file, a pair) comes back as a
@@ -698,7 +699,7 @@ bool ArmCpu::start (IOService *provider)
   info.cluster_type = clusterType (physical);
   info.powergate_latency = gIdleLatencyNs;
   if (gStats) { info.processor_idle = &ArmCpu::idleNotify; }
-  __atomic_fetch_or (&gCoreSeen, 1U << (logicalId & 7), __ATOMIC_RELEASE);
+  __atomic_fetch_or (&gCoreSeen, 1U << (logicalId & ARMCPU_SMP_MASK), __ATOMIC_RELEASE);
   setCPUNumber (info.log_id);
   unsigned smp = 0;
   PE_parse_boot_argn ("smp", &smp, sizeof (smp));
@@ -753,7 +754,7 @@ bool ArmCpu::finishSecondary (void)
   info.cluster_type = clusterType (static_cast<uint32_t> (affinity));
   info.powergate_latency = gIdleLatencyNs;
   if (gStats) { info.processor_idle = &ArmCpu::idleNotify; }
-  __atomic_fetch_or (&gCoreSeen, 1U << (logicalId & 7), __ATOMIC_RELEASE);
+  __atomic_fetch_or (&gCoreSeen, 1U << (logicalId & ARMCPU_SMP_MASK), __ATOMIC_RELEASE);
   perfmon_interrupt_handler_func pmi = nullptr;
   kern_return_t status = ml_processor_register (&info, &machProcessor, &ipi_handler, &pmi);
   if (status != KERN_SUCCESS) { armcpu_smp_fail[logicalId] = 4; return false; }
@@ -897,7 +898,7 @@ void ArmCpu::dispatch (void *target, void *, void *, int)
 // this core. The idle timeout is left alone.
 void ArmCpu::idleNotify (cpu_id_t cpu, boolean_t enter, uint64_t *)
 {
-  ArmCpuCoreStats &core = gCore[static_cast<ArmCpu *> (cpu)->logicalId & 7];
+  ArmCpuCoreStats &core = gCore[static_cast<ArmCpu *> (cpu)->logicalId & ARMCPU_SMP_MASK];
   const uint64_t now = counter ();
   if (enter) {
     if (core.wakeOpen != 0) { core.wakeOpen = 0; core.wokenBy[3] = core.wokenBy[3] + 1; }
@@ -916,7 +917,7 @@ void ArmCpu::idleNotify (cpu_id_t cpu, boolean_t enter, uint64_t *)
 void ArmCpu::interrupt (void)
 {
   unsigned drained=0;
-  ArmCpuCoreStats &core = gCore[logicalId & 7];
+  ArmCpuCoreStats &core = gCore[logicalId & ARMCPU_SMP_MASK];
   const bool fromIdle = core.wakeOpen != 0;
   for (;;) {
     armcpu_irq_phase=1;
@@ -934,7 +935,7 @@ void ArmCpu::interrupt (void)
     if(diagnosePower && drained>1000000)panic("ArmCpu: IRQ drain exceeds 1000000 id=%llx timer=%llu IPI=%llu",id,armcpu_timer_interrupts,armcpu_ipi_interrupts);
     if ((id & 0xffffff) == 27) {
       armcpu_timer_interrupts = armcpu_timer_interrupts + 1;
-      armcpu_core_timer[logicalId & 7] = armcpu_core_timer[logicalId & 7] + 1;
+      armcpu_core_timer[logicalId & ARMCPU_SMP_MASK] = armcpu_core_timer[logicalId & ARMCPU_SMP_MASK] + 1;
       timerTaken (core, core.wakeOpen != 0);
       wokenBy (core, 0);
       armcpu_irq_phase=2;
@@ -942,15 +943,15 @@ void ArmCpu::interrupt (void)
       armcpu_irq_phase=3;
     } else if ((id & 0xffffff) == 0) {
       armcpu_ipi_interrupts = armcpu_ipi_interrupts + 1;
-      armcpu_core_sgi[logicalId & 7] = armcpu_core_sgi[logicalId & 7] + 1;
+      armcpu_core_sgi[logicalId & ARMCPU_SMP_MASK] = armcpu_core_sgi[logicalId & ARMCPU_SMP_MASK] + 1;
       wokenBy (core, 1);
       ipiTaken (core, fromIdle);
       armcpu_irq_phase=4;
       if (ipi_handler != nullptr) { ipi_handler (); }
       armcpu_irq_phase=5;
-    } else if (gSpiIpi && (id & 0xffffff) >= kIpiSpiBase && (id & 0xffffff) < kIpiSpiBase + 8) {
+    } else if (gSpiIpi && (id & 0xffffff) >= kIpiSpiBase && (id & 0xffffff) < kIpiSpiBase + ARMCPU_SMP_SLOTS) {
       armcpu_ipi_interrupts = armcpu_ipi_interrupts + 1;
-      armcpu_core_sgi[logicalId & 7] = armcpu_core_sgi[logicalId & 7] + 1;
+      armcpu_core_sgi[logicalId & ARMCPU_SMP_MASK] = armcpu_core_sgi[logicalId & ARMCPU_SMP_MASK] + 1;
       wokenBy (core, 1);
       ipiTaken (core, fromIdle);
       armcpu_irq_phase = 4;
@@ -990,17 +991,17 @@ void ArmCpu::signalCPU (IOCPU *target)
   // nothing runs between the two counter reads. The start-up IPI a core sends itself from initCPU is counted but neither stamped
   // nor timed: the core takes it only when it first unmasks interrupts, which is not a cross-core delay, and on the boot core
   // initCPU runs in thread context, where the handler could run inside the timed send.
-  ArmCpuCoreStats &core = gCore[logicalId & 7];
+  ArmCpuCoreStats &core = gCore[logicalId & ARMCPU_SMP_MASK];
   core.sent = core.sent + 1;
   const bool timed = gStats && peer != this;
   uint64_t before = 0;
   if (timed) {
     before = counter ();
     uint64_t none = 0;
-    __atomic_compare_exchange_n (&gCore[peer->logicalId & 7].sentAt, &none, before, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+    __atomic_compare_exchange_n (&gCore[peer->logicalId & ARMCPU_SMP_MASK].sentAt, &none, before, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
   }
   if (gSpiIpi) {
-    spiIpiSend (gDist, peer->logicalId & 7);
+    spiIpiSend (gDist, peer->logicalId & ARMCPU_SMP_MASK);
   } else {
     __asm__ volatile ("dsb ishst\n\tmsr icc_sgi1r_el1, %0\n\tisb" :: "r" (sgi) : "memory");
   }
@@ -1017,14 +1018,14 @@ void ArmCpu::signalCPU (IOCPU *target)
 // take back, as IOCPU does by default. Both requests are counted, which says how many wakes a delayed signal would have saved.
 void ArmCpu::signalCPUDeferred (IOCPU *target)
 {
-  ArmCpuCoreStats &core = gCore[logicalId & 7];
+  ArmCpuCoreStats &core = gCore[logicalId & ARMCPU_SMP_MASK];
   core.sentDeferred = core.sentDeferred + 1;
   signalCPU (target);
 }
 
 void ArmCpu::signalCPUCancel (IOCPU *)
 {
-  ArmCpuCoreStats &core = gCore[logicalId & 7];
+  ArmCpuCoreStats &core = gCore[logicalId & ARMCPU_SMP_MASK];
   core.cancelled = core.cancelled + 1;
 }
 
@@ -1123,7 +1124,7 @@ extern "C" void armcpu_ipi_selftest (uint64_t aff)
 {
   uint64_t sgi = ((aff & 0xff00000000ULL) << 16) | ((aff & 0xff0000) << 16) | ((aff & 0xff00) << 8) | (1ULL << (aff & 0xff));
   armcpu_ipi_selftest_sent = armcpu_ipi_selftest_sent + 1;
-  if (gSpiIpi) { spiIpiSend (gDist, static_cast<uint32_t> ((aff >> 8) & 7)); return; }
+  if (gSpiIpi) { spiIpiSend (gDist, static_cast<uint32_t> ((aff >> 8) & ARMCPU_SMP_MASK)); return; }
   __asm__ volatile ("dsb ishst\n\tmsr icc_sgi1r_el1, %0\n\tisb" :: "r" (sgi) : "memory");
 }
 
