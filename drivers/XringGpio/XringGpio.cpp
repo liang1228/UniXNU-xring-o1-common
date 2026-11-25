@@ -45,6 +45,13 @@ inline uint32_t mmioRead32(uintptr_t addr)
     return val;
 }
 
+inline void mmioWrite32(uintptr_t addr, uint32_t val)
+{
+    __asm__ volatile("dsb st" ::: "memory");
+    *reinterpret_cast<volatile uint32_t *>(addr) = val;
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
 bool lookupArmIoReg(const char *nodePath, uint64_t *outPa, uint64_t *outSz)
 {
     IORegistryEntry *soc = IORegistryEntry::fromPath("/arm-io", gIODTPlane);
@@ -171,5 +178,25 @@ extern "C" bool xring_gpio_read_pin(uint32_t gpio, uint32_t *outVal)
     }
     uint32_t ext = mmioRead32(gBanks[bank].base + kRegExtPortA);
     *outVal = (ext >> bit) & 1u;
+    return true;
+}
+
+extern "C" bool xring_gpio_set_output(uint32_t gpio, bool high)
+{
+    uint32_t bank = gpio / kPinsPerBank;
+    uint32_t bit = gpio % kPinsPerBank;
+    if (bank >= kNumBanks || !gBanks[bank].ready) {
+        return false;
+    }
+    uintptr_t base = gBanks[bank].base;
+    /* XRING O1 DR0 (+0x08, pins 0..15) / DR1 (+0x0C, pins 16..31) use hiword write mask. */
+    uint32_t sub = bit & 15u;
+    uint32_t drOff = (bit < 16u) ? kRegDr0 : kRegDr1;
+    uint32_t drVal = (1u << (sub + 16u)) | (high ? (1u << sub) : 0u);
+    mmioWrite32(base + drOff, drVal);
+
+    uint32_t ddr = mmioRead32(base + kRegDdr);
+    ddr |= (1u << bit);
+    mmioWrite32(base + kRegDdr, ddr);
     return true;
 }

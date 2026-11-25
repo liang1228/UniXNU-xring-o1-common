@@ -28,6 +28,9 @@ uint32_t xring_gpio_probe_all(void);
 /* Read live pin level (0 or 1) from EXT_PORTA for global GPIO index 0..191. */
 bool xring_gpio_read_pin(uint32_t gpio, uint32_t *outVal);
 
+/* Drive global GPIO index 0..191 as output (sets hiword-masked DR0/DR1 before DDR). */
+bool xring_gpio_set_output(uint32_t gpio, bool high);
+
 #ifdef __cplusplus
 }
 #endif

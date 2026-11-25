@@ -252,6 +252,46 @@
             status = "disabled";
         };
 
+        /* Non-secure DW APB I2C12 for PTN3222 eUSB2 repeater @ 0x4F (verified live in Stage-7I). */
+        i2c12: i2c@ec10c000 {
+            compatible = "xring,dw-apb-i2c", "snps,designware-i2c";
+            unixnu,adt-name = "i2c12";
+            reg = <0x0 0xec10c000 0x0 0x1000>;
+            clock-frequency = <400000>;
+            interrupts = <0 140 4>;
+            status = "disabled";
+        };
+
+        /* Non-secure USB2-HS subsystem (all 4 MMIO blocks verified live 0-trap in Stage-7I). */
+        hss1_crg: clock-controller@e1a83000 {
+            compatible = "xring,o1-hss1-crg";
+            unixnu,adt-name = "hss1-crg";
+            reg = <0x0 0xe1a83000 0x0 0x1000>;
+            status = "disabled";
+        };
+
+        lpis_actrl: syscon@e1508000 {
+            compatible = "xring,o1-lpis-actrl";
+            unixnu,adt-name = "lpis-actrl";
+            reg = <0x0 0xe1508000 0x0 0x1000>;
+            status = "disabled";
+        };
+
+        usb_sctrl: syscon@e1890000 {
+            compatible = "xring,o1-usb-sctrl";
+            unixnu,adt-name = "usb-sctrl";
+            reg = <0x0 0xe1890000 0x0 0x1000>;
+            status = "disabled";
+        };
+
+        dwc3: usb@e1ac0000 {
+            compatible = "xring,snps,dwc3", "snps,dwc3";
+            unixnu,adt-name = "dwc3";
+            reg = <0x0 0xe1ac0000 0x0 0x10000>;
+            interrupts = <0 48 4>;
+            status = "disabled";
+        };
+
         /* XRING O1 uses ARM SMMUv3; incompatible with UniXNU ArmSmmu4K (SMMUv2). */
         media1_smmu: iommu@e7800000 {
             compatible = "arm,smmu-v3";
