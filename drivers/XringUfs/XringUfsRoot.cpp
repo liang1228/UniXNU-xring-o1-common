@@ -1,23 +1,28 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 /*
- * XringUfsRoot — Strictly Read-Only Dual-Boot D1 SHNGROOT v2 + VerifiedRoot
- * IOBlockStorageDevice provider for Xiaomi XRING O1 UFSHCI 4.0 LUN 2.
+ * XringUfsRoot — Dual-Boot D1 SHNGROOT v2 + VerifiedRoot RO provider AND
+ * 6-layer range-fenced SHNGDATA persistent store for Xiaomi XRING O1 UFSHCI 4.0 LUN 2.
  *
  * Security & Safety Invariants:
- *   - Strictly READ-ONLY: zero write/erase/unmap/format UPIU or SCSI CDB opcodes.
- *     reportWriteProtection() ALWAYS returns true; any non-kIODirectionIn request
- *     immediately returns kIOReturnNotWritable.
+ *   - XringUfsRootWindow (OS / SystemOS) is STRICTLY READ-ONLY: reportWriteProtection()
+ *     ALWAYS returns true; any non-kIODirectionIn request immediately returns
+ *     kIOReturnNotWritable and NEVER touches writeBlocks().
  *   - Discovers Dual-Boot D1 raw tail strictly above GPT #80 "userdata" via
- *     ShngRootCore.h (validates Primary GPT header + entries CRC32 and rejects
- *     any partition overlap with [tail_first_lba .. last_usable_lba]).
+ *     ShngRootCore.h (validates Primary GPT + Backup GPT CRC32 and rejects any
+ *     partition overlap with [tail_first_lba .. last_usable_lba]).
  *   - Authenticates SHNGROOT v2 manifest SHA-256 and RSA-3072-SHA256 VerifiedRoot
  *     envelopes ("OS.vroot", "SystemOS.vroot") into VM_PROT_READ kernel memory.
- *   - Verifies EVERY 4 KiB block via vr_verify_block() in a private non-DMA
+ *   - Verifies EVERY 4 KiB root block via vr_verify_block() in a private non-DMA
  *     snapshot buffer before exposing any bytes to APFS / IOStorageFamily.
+ *   - SHNGDATA writes are ONLY armed when xring-ufs-data=2 AND Primary GPT + Backup GPT +
+ *     SHNGROOT 4 KiB SHA-256 verify intact; EVERY write is double-checked at BOTH
+ *     ShngDataCore window translation AND SCSI WRITE(10) CDB construction against
+ *     an immutable writeFence_ strictly inside [SHNGROOT_end + 4 MiB .. BackupGPT - 1 GiB].
  *   - NEVER accesses TrustZone-firewalled offset 0x0CC (UFS_SECURITY).
  */
 
 #include "XringUfsRoot.h"
+#include "ShngDataCore.h"
 #include "ShngRootCore.h"
 #include "verified_root.h"
 
@@ -36,6 +41,7 @@
 #include <libkern/c++/OSString.h>
 #include <libkern/crypto/sha2.h>
 #include <libkern/libkern.h>
+#include <pexpert/pexpert.h>
 #include <vm/vm_kern.h>
 #include <vm/vm_map.h>
 
@@ -57,6 +63,17 @@ volatile uint64_t xring_ufs_root_read_requests = 0;
 volatile uint64_t xring_ufs_root_read_failures = 0;
 volatile uint32_t xring_ufs_root_integrity_failures = 0;
 volatile uint64_t xring_ufs_root_write_rejects = 0;
+
+volatile uint32_t xring_ufs_data_open_ok = 0;
+volatile uint32_t xring_ufs_data_mode_active = 0;
+volatile uint64_t xring_ufs_data_first_lba = 0;
+volatile uint64_t xring_ufs_data_blocks = 0;
+volatile uint64_t xring_ufs_data_reads = 0;
+volatile uint64_t xring_ufs_data_writes_fua = 0;
+volatile uint64_t xring_ufs_data_writes_cached = 0;
+volatile uint64_t xring_ufs_data_syncs = 0;
+volatile uint64_t xring_ufs_data_errors = 0;
+volatile uint64_t xring_ufs_data_write_rejects = 0;
 }
 
 namespace {
@@ -80,7 +97,8 @@ constexpr uint32_t kHcsUtrlrdy       = 1u << 1;
 
 constexpr uint32_t kUtrdCmdTypeUfs   = 1u << 28;
 constexpr uint32_t kUtrdNoData       = 0u << 25;
-constexpr uint32_t kUtrdDevToHost    = 2u << 25; /* READ ONLY */
+constexpr uint32_t kUtrdHostToDev    = 1u << 25; /* FENCED SHNGDATA WRITE ONLY */
+constexpr uint32_t kUtrdDevToHost    = 2u << 25; /* READ */
 constexpr uint32_t kUtrdInterrupt    = 1u << 24;
 constexpr uint32_t kOcsSuccess       = 0x00u;
 constexpr uint32_t kOcsInvalid       = 0x0Fu;
@@ -90,6 +108,7 @@ constexpr uint8_t kUpiuCommand       = 0x01u;
 constexpr uint8_t kUpiuNopIn         = 0x20u;
 constexpr uint8_t kUpiuResponse      = 0x21u;
 constexpr uint8_t kUpiuFlagRead      = 0x40u;
+constexpr uint8_t kUpiuFlagWrite     = 0x20u;
 
 constexpr uint8_t kScsiRead10        = 0x28u;
 constexpr uint8_t kScsiServiceAction = 0x9Eu;
@@ -102,7 +121,7 @@ constexpr uint32_t kUcdPrdtOffset    = 0x400u;
 
 constexpr uint8_t  kPrimaryLun       = 2u;
 /* 64 * 4 KiB = 256 KiB fits in one UFSHCI PRDT entry (max 256 KiB = 0x40000). */
-constexpr uint32_t kMaxChunkBlocks   = 64u;
+constexpr uint32_t kMaxChunkBlocks   = SHNG_DATA_MAX_CHUNK_LBAS;
 constexpr size_t   kDataBufBytes     = kMaxChunkBlocks * 4096u;
 
 struct UtrdSlot {
@@ -217,6 +236,10 @@ class XringUfsTransport {
     uint32_t blockSize_ = 0;
     uint64_t lastLba_ = 0;
 
+    /* Immutable once armed for SHNGDATA (xring-ufs-data=2 only). */
+    ShngWriteGuard writeFence_ = {};
+    bool writeFenceArmed_ = false;
+
     static inline uint16_t readBe16(const uint8_t *p) {
         return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) | p[1]);
     }
@@ -284,8 +307,8 @@ class XringUfsTransport {
         write32(kRegUtrlcnr, 1u);
         write32(kRegUtrldbr, 1u);
         if (!pollMask(kRegUtrldbr, 1u, 0u, timeoutMs, 5)) {
-            kprintf("[XRING_UFS_ROOT] TIMEOUT slot0: dbr=0x%x cnr=0x%x is=0x%x hcs=0x%x\n",
-                    read32(kRegUtrldbr), read32(kRegUtrlcnr), read32(kRegIs), read32(kRegHcs));
+            kprintf("[XRING_UFS_ROOT] TIMEOUT slot0: ddir=0x%x dbr=0x%x cnr=0x%x is=0x%x hcs=0x%x\n",
+                    ddir, read32(kRegUtrldbr), read32(kRegUtrlcnr), read32(kRegIs), read32(kRegHcs));
             write32(kRegUtrlclr, ~1u);
             (void)pollMask(kRegUtrldbr, 1u, 0u, 50, 10);
             return false;
@@ -294,7 +317,12 @@ class XringUfsTransport {
         write32(kRegIs, kIsUtrcs);
         cleanToMemory(utrlVa_, 64u);
         cleanToMemory(ucdVa_, 2048u);
-        return (utrd->dw[2] & 0xFFu) == kOcsSuccess;
+        uint32_t ocs = utrd->dw[2] & 0xFFu;
+        if (ocs != kOcsSuccess) {
+            kprintf("[XRING_UFS_ROOT] OCS FAIL: ddir=0x%x ocs=0x%x\n", ddir, ocs);
+            return false;
+        }
+        return true;
     }
     bool nopOutLocked() {
         bzero(ucdVa_, 2048u);
@@ -306,28 +334,46 @@ class XringUfsTransport {
         const uint8_t *rsp = ucdVa_ + kUcdRspOffset;
         return (rsp[0] & 0x3Fu) == kUpiuNopIn && rsp[3] == tag && rsp[6] == 0u;
     }
-    bool scsiReadLocked(const uint8_t *cdb, size_t cdbLen, uint32_t xferBytes) {
-        if (xferBytes == 0u || xferBytes > maxChunkBlocks_ * 4096u || (xferBytes & 3u) != 0u) return false;
+    bool scsiXferLocked(uint32_t ddir,
+                        uint8_t upiuFlags,
+                        const uint8_t *cdb,
+                        size_t cdbLen,
+                        uint32_t xferBytes,
+                        uint32_t timeoutMs)
+    {
+        if (ddir == kUtrdNoData) {
+            if (xferBytes != 0u || upiuFlags != 0u) return false;
+        } else {
+            if (xferBytes == 0u || xferBytes > maxChunkBlocks_ * 4096u || (xferBytes & 3u) != 0u) {
+                return false;
+            }
+        }
         for (unsigned attempt = 0u; attempt < 3u; ++attempt) {
             bzero(ucdVa_, 2048u);
             uint8_t *req = ucdVa_ + kUcdReqOffset;
             uint8_t tag = allocTag();
             req[0] = kUpiuCommand;
-            req[1] = kUpiuFlagRead;
+            req[1] = upiuFlags;
             req[2] = kPrimaryLun;
             req[3] = tag;
             writeBe32(req + 12, xferBytes);
             memcpy(req + 16, cdb, cdbLen);
 
-            auto *prdt = reinterpret_cast<PrdtEntry *>(ucdVa_ + kUcdPrdtOffset);
-            prdt[0].baseLo = static_cast<uint32_t>(dataPa_ & 0xFFFFFFFFULL);
-            prdt[0].baseHi = static_cast<uint32_t>(dataPa_ >> 32);
-            prdt[0].reserved = 0u;
-            prdt[0].byteCountMinus1 = (xferBytes - 1u) & 0x3FFFFu;
+            uint16_t prdtCount = 0u;
+            if (xferBytes > 0u) {
+                auto *prdt = reinterpret_cast<PrdtEntry *>(ucdVa_ + kUcdPrdtOffset);
+                prdt[0].baseLo = static_cast<uint32_t>(dataPa_ & 0xFFFFFFFFULL);
+                prdt[0].baseHi = static_cast<uint32_t>(dataPa_ >> 32);
+                prdt[0].reserved = 0u;
+                prdt[0].byteCountMinus1 = (xferBytes - 1u) & 0x3FFFFu;
+                prdtCount = 1u;
+                cleanToMemory(dataVa_, xferBytes);
+            }
 
-            cleanToMemory(dataVa_, xferBytes);
-            if (!submitSlot0Locked(kUtrdDevToHost, 1u, 1500)) return false;
-            cleanToMemory(dataVa_, xferBytes);
+            if (!submitSlot0Locked(ddir, prdtCount, timeoutMs)) return false;
+            if (ddir == kUtrdDevToHost && xferBytes > 0u) {
+                cleanToMemory(dataVa_, xferBytes);
+            }
 
             const uint8_t *rsp = ucdVa_ + kUcdRspOffset;
             uint8_t rspTxn = rsp[0] & 0x3Fu;
@@ -336,13 +382,19 @@ class XringUfsTransport {
             if (rspTxn == kUpiuResponse && rspCode == 0u && scsiStatus == 0x00u) {
                 return true;
             }
-            if (rspTxn == kUpiuResponse && rspCode == 0u && scsiStatus == 0x02u && attempt < 2u) {
+            if (rspTxn == kUpiuResponse && rspCode == 0u && scsiStatus == 0x02u) {
                 uint16_t senseLen = readBe16(rsp + 32);
                 uint8_t senseKey = (senseLen >= 14u) ? (rsp[34 + 2] & 0x0Fu) : 0u;
-                if (senseKey == 0x06u) {
-                    kprintf("[XRING_UFS_ROOT] lun%u cdb=0x%02x UNIT_ATTENTION, retrying\n", kPrimaryLun, cdb[0]);
+                uint8_t asc = (senseLen >= 14u) ? rsp[34 + 12] : 0u;
+                uint8_t ascq = (senseLen >= 14u) ? rsp[34 + 13] : 0u;
+                if (senseKey == 0x06u && attempt < 2u) {
+                    kprintf("[XRING_UFS_ROOT] lun%u cdb=0x%02x UNIT_ATTENTION (asc=0x%02x/%02x), retrying\n",
+                            kPrimaryLun, cdb[0], asc, ascq);
                     continue;
                 }
+                kprintf("[XRING_UFS_ROOT] scsi cdb=0x%02x CHECK_COND: sk=0x%x asc=0x%02x ascq=0x%02x\n",
+                        cdb[0], senseKey, asc, ascq);
+                return false;
             }
             kprintf("[XRING_UFS_ROOT] scsi cdb=0x%02x fail: txn=0x%02x rsp=0x%02x st=0x%02x\n",
                     cdb[0], rspTxn, rspCode, scsiStatus);
@@ -354,6 +406,7 @@ class XringUfsTransport {
 public:
     uint64_t lastLba() const { return lastLba_; }
     uint32_t blockSize() const { return blockSize_; }
+    bool isOnline() const { return online_; }
 
     bool open() {
         uint64_t ctrlPa = 0, ctrlSz = 0;
@@ -422,7 +475,7 @@ public:
             rc16[0] = kScsiServiceAction;
             rc16[1] = kSaReadCapacity16;
             writeBe32(rc16 + 10, 32u);
-            ok = scsiReadLocked(rc16, 16u, 32u);
+            ok = scsiXferLocked(kUtrdDevToHost, kUpiuFlagRead, rc16, 16u, 32u, 1500u);
             if (ok) {
                 lastLba_ = readBe64(dataVa_);
                 blockSize_ = readBe32(dataVa_ + 8);
@@ -431,6 +484,27 @@ public:
         online_ = ok && blockSize_ == 4096u && lastLba_ >= 8ULL && lastLba_ <= 0xFFFFFFFFULL;
         IOLockUnlock(lock_);
         return online_;
+    }
+
+    bool armWriteFence(const ShngWriteGuard &fence) {
+        if (!online_) return false;
+        if (fence.write_min_lba <= fence.userdata_last_lba ||
+            fence.write_min_lba > fence.write_max_lba ||
+            fence.write_max_lba >= lastLba_) {
+            return false;
+        }
+        IOLockLock(lock_);
+        if (writeFenceArmed_) {
+            bool same = (writeFence_.userdata_last_lba == fence.userdata_last_lba &&
+                         writeFence_.write_min_lba == fence.write_min_lba &&
+                         writeFence_.write_max_lba == fence.write_max_lba);
+            IOLockUnlock(lock_);
+            return same;
+        }
+        writeFence_ = fence;
+        __atomic_store_n(&writeFenceArmed_, true, __ATOMIC_RELEASE);
+        IOLockUnlock(lock_);
+        return true;
     }
 
     bool readBlocks(uint64_t lba, uint64_t nblks, void *dst) {
@@ -449,7 +523,7 @@ public:
             cdb[7] = static_cast<uint8_t>(chunk >> 8);
             cdb[8] = static_cast<uint8_t>(chunk & 0xFFu);
             uint32_t xfer = static_cast<uint32_t>(chunk) * 4096u;
-            if (!scsiReadLocked(cdb, 10u, xfer)) {
+            if (!scsiXferLocked(kUtrdDevToHost, kUpiuFlagRead, cdb, 10u, xfer, 1500u)) {
                 ok = false;
                 break;
             }
@@ -461,11 +535,64 @@ public:
         IOLockUnlock(lock_);
         return ok;
     }
+
+    bool writeBlocks(uint64_t lba, uint64_t nblks, const void *src, bool fua) {
+        if (!online_ || !__atomic_load_n(&writeFenceArmed_, __ATOMIC_ACQUIRE) ||
+            !src || nblks == 0ULL || !shng_write_allowed(&writeFence_, lba, nblks)) {
+            __atomic_fetch_add(&xring_ufs_data_write_rejects, 1ULL, __ATOMIC_RELAXED);
+            kprintf("[XRING_UFS_DATA] BLOCKED WRITE lba=%llu nblks=%llu armed=%u fence=[%llu..%llu]\n",
+                    static_cast<unsigned long long>(lba),
+                    static_cast<unsigned long long>(nblks),
+                    writeFenceArmed_ ? 1u : 0u,
+                    static_cast<unsigned long long>(writeFence_.write_min_lba),
+                    static_cast<unsigned long long>(writeFence_.write_max_lba));
+            return false;
+        }
+        const uint8_t *in = static_cast<const uint8_t *>(src);
+        IOLockLock(lock_);
+        bool ok = true;
+        uint64_t cur = lba, rem = nblks;
+        while (rem > 0ULL) {
+            uint16_t chunk = static_cast<uint16_t>(rem > maxChunkBlocks_ ? maxChunkBlocks_ : rem);
+            uint8_t cdb[10] = {};
+            if (shng_build_scsi_write10_cdb(&writeFence_, cur, chunk, fua, cdb) != SHNG_OK) {
+                __atomic_fetch_add(&xring_ufs_data_write_rejects, 1ULL, __ATOMIC_RELAXED);
+                kprintf("[XRING_UFS_DATA] BLOCKED CHUNK CDB lba=%llu chunk=%u\n",
+                        static_cast<unsigned long long>(cur), chunk);
+                ok = false;
+                break;
+            }
+            uint32_t xfer = static_cast<uint32_t>(chunk) * 4096u;
+            memcpy(dataVa_, in, xfer);
+            if (!scsiXferLocked(kUtrdHostToDev, kUpiuFlagWrite, cdb, 10u, xfer, 3000u)) {
+                ok = false;
+                break;
+            }
+            in += xfer;
+            cur += chunk;
+            rem -= chunk;
+        }
+        IOLockUnlock(lock_);
+        return ok;
+    }
+
+    bool syncCache() {
+        if (!online_) return false;
+        uint8_t cdb[10] = {};
+        shng_build_scsi_sync_cache10_cdb(cdb);
+        IOLockLock(lock_);
+        bool ok = scsiXferLocked(kUtrdNoData, 0u, cdb, 10u, 0u, 5000u);
+        IOLockUnlock(lock_);
+        return ok;
+    }
 };
 
 XringUfsTransport gTransport;
 ShngTailRegion gTail = {};
 ShngManifest gManifest = {};
+uint8_t gShngRootHdrSha256[32] = {};
+bool gBackupGptVerified = false;
+ShngDataWindow gDataWin = {};
 
 } // namespace
 
@@ -661,7 +788,6 @@ bool loadAndOpenVrootObject(const ShngEntry *obj, vm_offset_t *roAddrOut, vm_siz
         kmem_free(kernel_map, addr, allocSz);
         return false;
     }
-    /* Verify object SHA-256 matches SHNGROOT v2 manifest entry */
     uint8_t digest[32] = {};
     kernelSha256(reinterpret_cast<const void *>(addr), static_cast<size_t>(obj->size), digest);
     if (memcmp(digest, obj->sha256, 32u) != 0) {
@@ -669,7 +795,6 @@ bool loadAndOpenVrootObject(const ShngEntry *obj, vm_offset_t *roAddrOut, vm_siz
         kmem_free(kernel_map, addr, allocSz);
         return false;
     }
-    /* Lock read-only before authenticating so manifest is immutable for life of view */
     if (vm_map_protect(kernel_map, addr, addr + allocSz, TRUE, VM_PROT_READ) != KERN_SUCCESS) {
         kmem_free(kernel_map, addr, allocSz);
         return false;
@@ -730,27 +855,31 @@ extern "C" bool xring_ufs_root_start(IOService *nub)
     if (!gTransport.open()) {
         return false;
     }
-    uint8_t *gptBuf = static_cast<uint8_t *>(IOMallocData(5u * 4096u));
+    uint8_t *gptBuf = static_cast<uint8_t *>(IOMallocData(6u * 4096u));
     if (!gptBuf) return false;
     bool rdOk = gTransport.readBlocks(1ULL, 5ULL, gptBuf);
+    bool bakRdOk = rdOk && gTransport.readBlocks(gTransport.lastLba(), 1ULL, gptBuf + 5u * 4096u);
     if (!rdOk) {
-        IOFreeData(gptBuf, 5u * 4096u);
+        IOFreeData(gptBuf, 6u * 4096u);
         kprintf("[XRING_UFS_ROOT] FAIL: could not read LUN2 GPT LBA 1..5\n");
         return false;
     }
     ShngStatus st = shng_parse_gpt_tail(gptBuf, gptBuf + 4096u, 4u * 4096u, gTransport.lastLba(), &gTail);
-    IOFreeData(gptBuf, 5u * 4096u);
+    ShngStatus bakSt = bakRdOk ? shng_verify_backup_gpt(gptBuf + 5u * 4096u, gptBuf, gTransport.lastLba()) : SHNG_ERR_ARG;
+    IOFreeData(gptBuf, 6u * 4096u);
     if (st != SHNG_OK) {
         kprintf("[XRING_UFS_ROOT] FAIL: shng_parse_gpt_tail rc=%d (disk_last_lba=%llu)\n",
                 static_cast<int>(st), static_cast<unsigned long long>(gTransport.lastLba()));
         return false;
     }
-    kprintf("[XRING_UFS_ROOT] Dual-Boot D1 tail verified: entries=%u ud_last=%llu tail=[%llu..%llu] (%llu GiB)\n",
+    gBackupGptVerified = (bakSt == SHNG_OK);
+    kprintf("[XRING_UFS_ROOT] Dual-Boot D1 tail verified: entries=%u ud_last=%llu tail=[%llu..%llu] (%llu GiB) bak_gpt=%u\n",
             gTail.num_entries,
             static_cast<unsigned long long>(gTail.userdata_last_lba),
             static_cast<unsigned long long>(gTail.tail_first_lba),
             static_cast<unsigned long long>(gTail.tail_last_lba),
-            static_cast<unsigned long long>(gTail.tail_bytes >> 30));
+            static_cast<unsigned long long>(gTail.tail_bytes >> 30),
+            gBackupGptVerified ? 1u : 0u);
 
     uint8_t *manBuf = static_cast<uint8_t *>(IOMallocData(4096u));
     if (!manBuf) return false;
@@ -762,6 +891,9 @@ extern "C" bool xring_ufs_root_start(IOService *nub)
         return false;
     }
     st = shng_parse_manifest(manBuf, gTail.tail_bytes, kernelSha256, &gManifest);
+    if (st == SHNG_OK) {
+        kernelSha256(manBuf, 4096u, gShngRootHdrSha256);
+    }
     IOFreeData(manBuf, 4096u);
     if (st != SHNG_OK) {
         kprintf("[XRING_UFS_ROOT] FAIL: shng_parse_manifest rc=%d\n", static_cast<int>(st));
@@ -777,7 +909,7 @@ extern "C" bool xring_ufs_root_start(IOService *nub)
     xring_ufs_root_tail_lba = gTail.tail_first_lba;
     xring_ufs_root_tail_lbas = gTail.tail_lbas;
     __atomic_store_n(&xring_ufs_root_ready, 1u, __ATOMIC_RELEASE);
-    kprintf("[XRING_UFS_ROOT] PASS: 2 verified RO windows online (zero UFS writes)\n");
+    kprintf("[XRING_UFS_ROOT] PASS: 2 verified RO windows online\n");
     return true;
 }
 
@@ -789,3 +921,156 @@ extern "C" int native_ufs_block_authenticates(IOService *provider, const char *u
     }
     return win->authenticatesVolume(uuid, manifestDigest) ? 1 : 0;
 }
+
+extern "C" {
+
+unsigned xring_ufs_data_store_mode(void)
+{
+    uint32_t mode = 0u;
+    if (!PE_parse_boot_argn("xring-ufs-data", &mode, sizeof(mode))) {
+        return 0u;
+    }
+    if (mode > 2u) return 0u;
+    return mode;
+}
+
+unsigned xring_ufs_data_store_gpt_check(void)
+{
+    if (!__atomic_load_n(&xring_ufs_root_ready, __ATOMIC_ACQUIRE) || !gTransport.isOnline()) {
+        return 0xFFu;
+    }
+    uint8_t *buf = static_cast<uint8_t *>(IOMallocData(7u * 4096u));
+    if (!buf) return 0xFEu;
+    bool ok = gTransport.readBlocks(1ULL, 5ULL, buf) &&
+              gTransport.readBlocks(gTransport.lastLba(), 1ULL, buf + 5u * 4096u) &&
+              gTransport.readBlocks(gTail.tail_first_lba, 1ULL, buf + 6u * 4096u);
+    unsigned mask = 0xFDu;
+    if (ok) {
+        mask = shng_gpt_integrity_check(
+            buf, buf + 4096u, 4u * 4096u,
+            buf + 5u * 4096u, buf + 6u * 4096u,
+            gTransport.lastLba(), &gTail, gShngRootHdrSha256, kernelSha256);
+    }
+    IOFreeData(buf, 7u * 4096u);
+    return mask;
+}
+
+int xring_ufs_data_store_open(uint64_t blocks, uint64_t *first_lba, const char **why)
+{
+    unsigned mode = xring_ufs_data_store_mode();
+    if (mode == 0u) {
+        if (why) *why = "xring-ufs-data disabled";
+        return 0;
+    }
+    if (!__atomic_load_n(&xring_ufs_root_ready, __ATOMIC_ACQUIRE) || !gTransport.isOnline()) {
+        if (why) *why = "XringUfsRoot not ready";
+        return 0;
+    }
+    if (!gBackupGptVerified) {
+        if (why) *why = "Backup GPT not verified";
+        return 0;
+    }
+    unsigned gptMask = xring_ufs_data_store_gpt_check();
+    if (gptMask != 0u) {
+        if (why) *why = "Pre-open GPT/SHNGROOT integrity check failed";
+        kprintf("[XRING_UFS_DATA] REFUSED open: gpt_check=0x%x\n", gptMask);
+        return 0;
+    }
+
+    ShngDataWindow win = {};
+    ShngStatus st = shng_data_open(&gTail, &gManifest, blocks, mode == 1u, &win);
+    if (st != SHNG_OK) {
+        if (why) *why = "shng_data_open bounds/guardrail failed";
+        kprintf("[XRING_UFS_DATA] REFUSED open: shng_data_open rc=%d req_blocks=%llu\n",
+                static_cast<int>(st), static_cast<unsigned long long>(blocks));
+        return 0;
+    }
+    if (mode == 2u) {
+        if (!gTransport.armWriteFence(win.guard)) {
+            if (why) *why = "armWriteFence failed";
+            kprintf("[XRING_UFS_DATA] REFUSED open: armWriteFence failed\n");
+            return 0;
+        }
+    }
+
+    gDataWin = win;
+    xring_ufs_data_mode_active = mode;
+    xring_ufs_data_first_lba = win.first_lba;
+    xring_ufs_data_blocks = win.blocks;
+    __atomic_store_n(&xring_ufs_data_open_ok, 1u, __ATOMIC_RELEASE);
+
+    if (first_lba) *first_lba = win.first_lba;
+    if (why) *why = "";
+    kprintf("[XRING_UFS_DATA] OPEN PASS mode=%u (%s) first_lba=%llu last_lba=%llu blocks=%llu (%llu MiB) fence=[%llu..%llu] ud_last=%llu\n",
+            mode, mode == 2u ? "RW-FENCED" : "RO-PROBE",
+            static_cast<unsigned long long>(win.first_lba),
+            static_cast<unsigned long long>(win.last_lba),
+            static_cast<unsigned long long>(win.blocks),
+            static_cast<unsigned long long>(win.blocks >> 8),
+            static_cast<unsigned long long>(win.guard.write_min_lba),
+            static_cast<unsigned long long>(win.guard.write_max_lba),
+            static_cast<unsigned long long>(win.guard.userdata_last_lba));
+    return 1;
+}
+
+int xring_ufs_data_store_read(uint64_t block, uint32_t count, void *dst)
+{
+    if (!__atomic_load_n(&xring_ufs_data_open_ok, __ATOMIC_ACQUIRE) || !dst) return 0;
+    uint64_t ufsLba = 0ULL;
+    if (shng_data_translate(&gDataWin, block, count, false, &ufsLba) != SHNG_OK) {
+        __atomic_fetch_add(&xring_ufs_data_errors, 1ULL, __ATOMIC_RELAXED);
+        return 0;
+    }
+    if (!gTransport.readBlocks(ufsLba, count, dst)) {
+        __atomic_fetch_add(&xring_ufs_data_errors, 1ULL, __ATOMIC_RELAXED);
+        return 0;
+    }
+    __atomic_fetch_add(&xring_ufs_data_reads, count, __ATOMIC_RELAXED);
+    return 1;
+}
+
+static int xring_ufs_data_store_write_impl(uint64_t block, uint32_t count, const void *src, bool fua)
+{
+    if (!__atomic_load_n(&xring_ufs_data_open_ok, __ATOMIC_ACQUIRE) || !src) return 0;
+    uint64_t ufsLba = 0ULL;
+    ShngStatus st = shng_data_translate(&gDataWin, block, count, true, &ufsLba);
+    if (st != SHNG_OK) {
+        __atomic_fetch_add(&xring_ufs_data_write_rejects, 1ULL, __ATOMIC_RELAXED);
+        kprintf("[XRING_UFS_DATA] REJECT write rel=%llu cnt=%u fua=%u rc=%d\n",
+                static_cast<unsigned long long>(block), count, fua ? 1u : 0u, static_cast<int>(st));
+        return 0;
+    }
+    if (!gTransport.writeBlocks(ufsLba, count, src, fua)) {
+        __atomic_fetch_add(&xring_ufs_data_errors, 1ULL, __ATOMIC_RELAXED);
+        return 0;
+    }
+    if (fua) {
+        __atomic_fetch_add(&xring_ufs_data_writes_fua, count, __ATOMIC_RELAXED);
+    } else {
+        __atomic_fetch_add(&xring_ufs_data_writes_cached, count, __ATOMIC_RELAXED);
+    }
+    return 1;
+}
+
+int xring_ufs_data_store_write(uint64_t block, uint32_t count, const void *src)
+{
+    return xring_ufs_data_store_write_impl(block, count, src, true);
+}
+
+int xring_ufs_data_store_write_cached(uint64_t block, uint32_t count, const void *src)
+{
+    return xring_ufs_data_store_write_impl(block, count, src, false);
+}
+
+int xring_ufs_data_store_sync(void)
+{
+    if (!__atomic_load_n(&xring_ufs_data_open_ok, __ATOMIC_ACQUIRE)) return 0;
+    if (!gTransport.syncCache()) {
+        __atomic_fetch_add(&xring_ufs_data_errors, 1ULL, __ATOMIC_RELAXED);
+        return 0;
+    }
+    __atomic_fetch_add(&xring_ufs_data_syncs, 1ULL, __ATOMIC_RELAXED);
+    return 1;
+}
+
+} // extern "C"

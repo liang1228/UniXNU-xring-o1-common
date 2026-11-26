@@ -32,6 +32,7 @@ typedef enum ShngStatus {
     SHNG_ERR_MANIFEST_HASH = -7,
     SHNG_ERR_BOUNDS = -8,
     SHNG_ERR_VERSION = -9,
+    SHNG_ERR_RO = -10,
 } ShngStatus;
 
 typedef int (*ShngSha256Fn)(const void *data, size_t len, uint8_t out[32]);
