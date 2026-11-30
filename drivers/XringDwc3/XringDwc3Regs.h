@@ -46,9 +46,8 @@ extern "C" {
 #define XR_HSS1_CLKGT0_SCTRL_APB_BIT    (1u << 8)
 /* 2 USB clocks in CLKGT2: ACLK_USBCTRL_TPC(1), PCLK_EUSB_ABRG_SLV(2) */
 #define XR_HSS1_CLKGT2_USB_MASK         0x00000006u
-/* 4 USB resets in RST0: SCTRL_APB(9), EUSB_APB(10), USB_VCC(14), USBCTRL_TPC(21) */
-#define XR_HSS1_RST0_USB_MASK           0x00204600u
-#define XR_HSS1_RST0_SCTRL_APB_BIT      (1u << 9)
+/* SCTRL, USBSYS_APB_N (eUSB, TCA and both ComboPHY APBs), VCC and USBCTRL TPC. */
+#define XR_HSS1_RST0_USB_MASK           0x00207E00u
 
 /* ---- LPIS_ACTRL (0xE1508000) ---- */
 #define XR_LPIS_HSS1_BUS_PDOM_REQ       0x04C0u
@@ -65,7 +64,7 @@ extern "C" {
 #define XR_USBS_DEBUG_STATUS            0x0034u
 #define XR_USBS_PIPE_STATUS             0x0038u
 #define XR_USBS_VBUS_VALID_CC_SEL       0x0040u
-#define XR_USBS_STAR_FIX_DISABLE        0x004Cu
+#define XR_USBS_PIPE_MX_PCLK_READY      0x0090u
 #define XR_USBS_INTR_MASK               0x00BCu
 #define XR_USBS_CTRL_RST_N_W1S          0x00C0u
 #define XR_USBS_CTRL_RST_N_W1C          0x00C4u
@@ -76,17 +75,31 @@ extern "C" {
 #define XR_USBS_EUSB_RST_W1S            0x016Cu
 #define XR_USBS_EUSB_RST_W1C            0x0170u
 #define XR_USBS_EUSB_RST_RO             0x0174u
+#define XR_USBS_UTMI_CLK_FORCE_EN       0x0184u
 #define XR_USBS_PHY_TEST_MODE           0x0224u
-#define XR_USBS_COMBOPHY_BYPASS         0x02BCu
+#define XR_USBS_COMBOPHY_POWER_PRESENT  0x023Cu
+#define XR_USBS_COMBOPHY_APB0_MODE      0x0250u
+#define XR_USBS_COMBOPHY_RESET_W1C      0x0294u
+#define XR_USBS_COMBOPHY_POWER_EN       0x02A0u
+#define XR_USBS_COMBOPHY_POWER_STABLE   0x02A4u
+#define XR_USBS_COMBOPHY_SRAM_BOOT      0x02A8u
+#define XR_USBS_COMBOPHY_SRAM_INIT      0x02ACu
 
 #define XR_USBS_VBUS_SEL_BIT            (1u << 0)
 #define XR_USBS_VBUS_CC_BIT             (1u << 1)
-#define XR_USBS_STAR_DECOUPLE_U3_BIT    (1u << 3)
 #define XR_USBS_INTR_ACPU_MASK_BIT      (1u << 0)
 #define XR_USBS_INTR_ADSP_MASK_BIT      (1u << 2)
 #define XR_USBS_PLL_CPBIAS_MASK         0x0000007Fu
 #define XR_USBS_PHY_TEST_PWRDN_BIT      (1u << 1)
-#define XR_USBS_COMBOPHY_BYPASS_U2ONLY  0x00000003u /* COMBO_DIV_EN(0) | USB2_ONLY(1) */
+#define XR_USBS_COMBOPHY_POWER_MASK     0x07u /* PCS, PMA and UPCS */
+#define XR_USBS_COMBOPHY_STABLE_MASK    0x03u /* PCS and UPCS */
+#define XR_USBS_COMBOPHY_APB0_MODE_MASK 0x03u
+#define XR_USBS_COMBOPHY_BOOT_MODE_MASK 0x1Eu /* SRAM mode and bootload mode */
+#define XR_USBS_COMBOPHY_SRAM_DONE_BIT  0x01u
+#define XR_USB_TCA_TIMEOUT_REG          0x24u
+#define XR_USB_TCA_TIMEOUT_MASK         0xFFFFFu
+#define XR_USB_COMBOPHY_FW_OFFSET       0x20000u
+#define XR_USB_COMBOPHY_APB_SIZE        0x40000u
 
 /* ---- PTN3222 eUSB2 Repeater @ 0x4F (xr-usb-repeater.c) ---- */
 #define XR_PTN_REG_RESET_CONTROL        0x01u
@@ -160,9 +173,12 @@ static const XringPtn3222RegPair kXringPtn3222DeviceTune[XR_PTN3222_DEVICE_TUNE_
 #define XR_DWC3_GUCTL1_HW_LPM_CAP_DIS   (1u << 14)
 #define XR_DWC3_GBMUCTL_ACTIVE_ID_EN    (1u << 1)
 
-/* GUSB2PHYCFG0 bits */
+/* GUSB2PHYCFG0 / GUSB3PIPECTL0 bits */
 #define XR_DWC3_GUSB2PHYCFG_SUSPHY      (1u << 6)
 #define XR_DWC3_GUSB2PHYCFG_ENBLSLPM    (1u << 8)
+#define XR_DWC3_GUSB2PHYCFG_PHYSOFTRST  (1u << 31)
+#define XR_DWC3_GUSB3PIPECTL_SUSPHY     (1u << 17)
+#define XR_DWC3_GUSB3PIPECTL_PHYSOFTRST (1u << 31)
 
 /* GEVNTSIZ0 bits */
 #define XR_DWC3_GEVNTSIZ_SIZE_MASK      0x0000FFFFu
@@ -197,6 +213,8 @@ typedef enum {
     XR_DWC3_ERR_CSFTRST_TIMEOUT = -11,
     XR_DWC3_ERR_EVNTBUF_INVALID = -12,
     XR_DWC3_ERR_HALT_TIMEOUT = -13,
+    XR_DWC3_ERR_COMBOPHY_POWER = -14,
+    XR_DWC3_ERR_COMBOPHY_SRAM = -15,
 } XringDwc3Status;
 
 /* MMIO block selector for host-testable callbacks */
@@ -205,6 +223,9 @@ typedef enum {
     XR_USB_BLK_LPIS_ACTRL = 1,
     XR_USB_BLK_USB_SCTRL = 2,
     XR_USB_BLK_DWC3 = 3,
+    XR_USB_BLK_COMBOPHY_APB,
+    XR_USB_BLK_COMBOPHY_TCA,
+    XR_USB_BLK_COUNT,
 } XringUsbBlock;
 
 typedef struct {
@@ -220,6 +241,8 @@ typedef struct {
 typedef struct {
     uint64_t evnt_buf_pa;      /* 64-byte aligned physical address of non-coherent Event Buffer */
     uint32_t evnt_buf_size;    /* 4..65532 bytes, multiple of 4 (typically 4096) */
+    const uint16_t *combophy_firmware;
+    uint32_t combophy_words;
     bool configure_ptn3222;    /* Drive GPIO_154 + verify/tune PTN3222 @ 0x4F on I2C12 */
     bool enable_acpu_irq;      /* Unmask USB_INTR_MASK bit 0 (ACPU); always masks ADSP bit 2 */
     bool assert_run_stop;      /* Assert DCTL.RUN_STOP (bit 31) at end of bring-up */
@@ -228,12 +251,18 @@ typedef struct {
 typedef struct {
     uint32_t stage;            /* 0..9 bring-up milestone */
     uint32_t sctrl_version;
+    uint32_t sctrl_debug;
+    uint32_t sctrl_pclk_ready;
     uint32_t dwc3_gsnpsid;
     uint32_t dwc3_ver_number;
     uint32_t dwc3_ver_type;
     uint32_t dwc3_hwparams0;
     uint32_t dwc3_hwparams3;
     uint32_t dwc3_num_eps;
+    uint32_t dwc3_gctl;
+    uint32_t dwc3_gusb2phycfg0;
+    uint32_t dwc3_gusb3pipectl0;
+    uint32_t dwc3_dctl;
     uint32_t dwc3_dsts;
     uint8_t  ptn_rev_id;
     uint32_t ptn_chip_id;

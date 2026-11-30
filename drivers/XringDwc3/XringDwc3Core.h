@@ -50,13 +50,68 @@ static inline XringDwc3Status xring_dwc3_fail(XringDwc3State *state, XringDwc3St
     return err;
 }
 
+static inline bool xring_dwc3_wait_phy(const XringDwc3Ops *ops, uint32_t reg,
+                                      uint32_t mask, uint32_t interval, uint32_t polls)
+{
+    for (uint32_t i = 0; ; ++i) {
+        if ((ops->mmio_read32(ops->ctx, XR_USB_BLK_USB_SCTRL, reg) & mask) == mask) {
+            return true;
+        }
+        if (i == polls) {
+            return false;
+        }
+        ops->delay_us(ops->ctx, interval);
+    }
+}
+
+/* O1 ASIC sequence in xr-usb-combophy.c:combophy_enable_setting and release_updatefw. */
+static inline XringDwc3Status xring_dwc3_start_combophy(const XringDwc3Ops *ops,
+                                                      const XringDwc3Config *cfg)
+{
+    if (!xring_dwc3_wait_phy(ops, XR_USBS_COMBOPHY_POWER_EN, XR_USBS_COMBOPHY_POWER_MASK, 50u, 60u)) {
+        return XR_DWC3_ERR_COMBOPHY_POWER;
+    }
+    uint32_t reg = ops->mmio_read32(ops->ctx, XR_USB_BLK_USB_SCTRL, XR_USBS_COMBOPHY_POWER_STABLE);
+    ops->mmio_write32(ops->ctx, XR_USB_BLK_USB_SCTRL, XR_USBS_COMBOPHY_POWER_STABLE,
+                     reg | XR_USBS_COMBOPHY_STABLE_MASK);
+    ops->delay_us(ops->ctx, 50u);
+    reg = ops->mmio_read32(ops->ctx, XR_USB_BLK_USB_SCTRL, XR_USBS_COMBOPHY_POWER_PRESENT);
+    ops->mmio_write32(ops->ctx, XR_USB_BLK_USB_SCTRL, XR_USBS_COMBOPHY_POWER_PRESENT, reg | 1u);
+    reg = ops->mmio_read32(ops->ctx, XR_USB_BLK_USB_SCTRL, XR_USBS_COMBOPHY_APB0_MODE);
+    ops->mmio_write32(ops->ctx, XR_USB_BLK_USB_SCTRL, XR_USBS_COMBOPHY_APB0_MODE,
+                     (reg & ~XR_USBS_COMBOPHY_APB0_MODE_MASK) | 1u);
+    reg = ops->mmio_read32(ops->ctx, XR_USB_BLK_USB_SCTRL, XR_USBS_COMBOPHY_SRAM_BOOT);
+    ops->mmio_write32(ops->ctx, XR_USB_BLK_USB_SCTRL, XR_USBS_COMBOPHY_SRAM_BOOT,
+                     reg & ~XR_USBS_COMBOPHY_BOOT_MODE_MASK);
+    ops->mmio_write32(ops->ctx, XR_USB_BLK_USB_SCTRL, XR_USBS_COMBOPHY_RESET_W1C, 1u);
+    reg = ops->mmio_read32(ops->ctx, XR_USB_BLK_COMBOPHY_TCA, XR_USB_TCA_TIMEOUT_REG);
+    ops->mmio_write32(ops->ctx, XR_USB_BLK_COMBOPHY_TCA, XR_USB_TCA_TIMEOUT_REG,
+                     reg | XR_USB_TCA_TIMEOUT_MASK);
+
+    if (!xring_dwc3_wait_phy(ops, XR_USBS_COMBOPHY_SRAM_INIT, XR_USBS_COMBOPHY_SRAM_DONE_BIT, 20u, 150u)) {
+        return XR_DWC3_ERR_COMBOPHY_SRAM;
+    }
+    for (uint32_t i = 0; i < cfg->combophy_words; ++i) {
+        ops->mmio_write32(ops->ctx, XR_USB_BLK_COMBOPHY_APB, XR_USB_COMBOPHY_FW_OFFSET + 4u * i,
+                         cfg->combophy_firmware[i]);
+    }
+    /* The platform MMIO writes complete before publishing SRAM load done. */
+    ops->delay_us(ops->ctx, 1u);
+    reg = ops->mmio_read32(ops->ctx, XR_USB_BLK_USB_SCTRL, XR_USBS_COMBOPHY_SRAM_BOOT);
+    ops->mmio_write32(ops->ctx, XR_USB_BLK_USB_SCTRL, XR_USBS_COMBOPHY_SRAM_BOOT,
+                     reg | XR_USBS_COMBOPHY_SRAM_DONE_BIT);
+    return XR_DWC3_OK;
+}
+
 static inline XringDwc3Status xring_dwc3_bring_up(
     const XringDwc3Ops *ops,
     const XringDwc3Config *cfg,
     XringDwc3State *state)
 {
     if (ops == NULL || cfg == NULL || state == NULL ||
-        ops->mmio_read32 == NULL || ops->mmio_write32 == NULL || ops->delay_us == NULL) {
+        ops->mmio_read32 == NULL || ops->mmio_write32 == NULL || ops->delay_us == NULL ||
+        cfg->combophy_firmware == NULL || cfg->combophy_words == 0u ||
+        cfg->combophy_words > (XR_USB_COMBOPHY_APB_SIZE - XR_USB_COMBOPHY_FW_OFFSET) / 4u) {
         return xring_dwc3_fail(state, XR_DWC3_ERR_INVALID_ARG);
     }
     if (!xring_dwc3_validate_event_buffer(cfg->evnt_buf_pa, cfg->evnt_buf_size)) {
@@ -100,12 +155,12 @@ static inline XringDwc3Status xring_dwc3_bring_up(
     }
     state->stage = 2u;
 
-    /* Gate 3: HSS1_CRG resets (SCTRL_APB, EUSB_APB, USB_VCC, USBCTRL_TPC) */
+    /* Gate 3: release HSS1_CRG USB resets, including ComboPHY APBs. */
     ops->mmio_write32(ops->ctx, XR_USB_BLK_HSS1_CRG, XR_HSS1_RST0_W1S, XR_HSS1_RST0_USB_MASK);
     ops->delay_us(ops->ctx, 200u);
 
     uint32_t rst0 = ops->mmio_read32(ops->ctx, XR_USB_BLK_HSS1_CRG, XR_HSS1_RST0_RO);
-    if ((rst0 & XR_HSS1_RST0_SCTRL_APB_BIT) == 0u) {
+    if ((rst0 & XR_HSS1_RST0_USB_MASK) != XR_HSS1_RST0_USB_MASK) {
         return xring_dwc3_fail(state, XR_DWC3_ERR_RST_GATE);
     }
     state->stage = 3u;
@@ -140,7 +195,7 @@ static inline XringDwc3Status xring_dwc3_bring_up(
     }
     state->stage = 4u;
 
-    /* Gate 5: USB_SCTRL (0xE1890000) PHY un-powerdown, eUSB enable, USB2-only COMBOPHY_BYPASS, VBUS, CTRL_RST */
+    /* Gate 5: start eUSB and ComboPHY, then release the controller. */
     uint32_t ver = ops->mmio_read32(ops->ctx, XR_USB_BLK_USB_SCTRL, XR_USBS_VERSION);
     state->sctrl_version = ver;
     if (ver == 0u || ver == 0xFFFFFFFFu) {
@@ -163,12 +218,15 @@ static inline XringDwc3Status xring_dwc3_bring_up(
     reg = ops->mmio_read32(ops->ctx, XR_USB_BLK_USB_SCTRL, XR_USBS_EUSB_SOFT_ENABLE);
     ops->mmio_write32(ops->ctx, XR_USB_BLK_USB_SCTRL, XR_USBS_EUSB_SOFT_ENABLE, reg | 1u);
 
-    /* USB2-only ComboPHY bypass (zero ComboPHY SRAM firmware needed) */
-    reg = ops->mmio_read32(ops->ctx, XR_USB_BLK_USB_SCTRL, XR_USBS_COMBOPHY_BYPASS);
-    ops->mmio_write32(ops->ctx, XR_USB_BLK_USB_SCTRL, XR_USBS_COMBOPHY_BYPASS, reg | XR_USBS_COMBOPHY_BYPASS_U2ONLY);
+    /* Keep UTMI clock forced on during eUSB2 PHY & DWC3 bring-up so synchronous resets complete */
+    reg = ops->mmio_read32(ops->ctx, XR_USB_BLK_USB_SCTRL, XR_USBS_UTMI_CLK_FORCE_EN);
+    ops->mmio_write32(ops->ctx, XR_USB_BLK_USB_SCTRL, XR_USBS_UTMI_CLK_FORCE_EN, reg | 1u);
+    ops->delay_us(ops->ctx, 200u);
 
-    reg = ops->mmio_read32(ops->ctx, XR_USB_BLK_USB_SCTRL, XR_USBS_STAR_FIX_DISABLE);
-    ops->mmio_write32(ops->ctx, XR_USB_BLK_USB_SCTRL, XR_USBS_STAR_FIX_DISABLE, reg | XR_USBS_STAR_DECOUPLE_U3_BIT);
+    XringDwc3Status phy_status = xring_dwc3_start_combophy(ops, cfg);
+    if (phy_status != XR_DWC3_OK) {
+        return xring_dwc3_fail(state, phy_status);
+    }
 
     /* Force software VBUS valid: SEL=0, CC=1 */
     reg = ops->mmio_read32(ops->ctx, XR_USB_BLK_USB_SCTRL, XR_USBS_VBUS_VALID_CC_SEL);
@@ -187,12 +245,14 @@ static inline XringDwc3Status xring_dwc3_bring_up(
 
     /* Release DWC3 controller reset & verify */
     ops->mmio_write32(ops->ctx, XR_USB_BLK_USB_SCTRL, XR_USBS_CTRL_RST_N_W1S, 1u);
-    ops->delay_us(ops->ctx, 2000u);
+    ops->delay_us(ops->ctx, 5000u);
 
     uint32_t ctrl_rst = ops->mmio_read32(ops->ctx, XR_USB_BLK_USB_SCTRL, XR_USBS_CTRL_RST_N_RO);
     if ((ctrl_rst & 1u) == 0u) {
         return xring_dwc3_fail(state, XR_DWC3_ERR_CTRL_RST);
     }
+    state->sctrl_debug = ops->mmio_read32(ops->ctx, XR_USB_BLK_USB_SCTRL, XR_USBS_DEBUG_STATUS);
+    state->sctrl_pclk_ready = ops->mmio_read32(ops->ctx, XR_USB_BLK_USB_SCTRL, XR_USBS_PIPE_MX_PCLK_READY);
     state->stage = 5u;
 
     /* Gate 6: DWC_usb31 v2.00a (0xE1AC0000) identification */
@@ -209,7 +269,60 @@ static inline XringDwc3Status xring_dwc3_bring_up(
     state->dwc3_num_eps = xring_dwc3_decode_num_eps(state->dwc3_hwparams3);
     state->stage = 6u;
 
-    /* DWC3 Device Soft Reset (DCTL.CSFTRST) */
+    /*
+     * Mandatory BEFORE DCTL.CSFTRST on Synopsys DWC_usb31 (verified live on XRING O1):
+     *   1. Un-suspend USB2 & USB3 PHY clocks (GUSB2PHYCFG0.SUSPHY=0, GUSB3PIPECTL0.SUSPHY=0),
+     *      disable clock gating (GCTL.DSBLCLKGTNG=1), and select Device mode (PRTCAPDIR=2).
+     *   2. Run Synopsys GCTL.CORESOFTRESET + PHYSOFTRST pulse so PHY/core clocks synchronize.
+     *   3. Re-apply XRING O1 quirks + clear SUSPHY before pulsing DCTL.CSFTRST; otherwise
+     *      DCTL.CSFTRST hangs waiting for gated utmi_clk / pipe_clk edges!
+     */
+    reg = ops->mmio_read32(ops->ctx, XR_USB_BLK_DWC3, XR_DWC3_GCTL);
+    reg |= XR_DWC3_GCTL_DSBLCLKGTNG | XR_DWC3_GCTL_CORESOFTRESET;
+    reg = (reg & ~XR_DWC3_GCTL_PRTCAPDIR_MASK) | (XR_DWC3_GCTL_PRTCAP_DEVICE << XR_DWC3_GCTL_PRTCAPDIR_SHIFT);
+    ops->mmio_write32(ops->ctx, XR_USB_BLK_DWC3, XR_DWC3_GCTL, reg);
+
+    uint32_t u2cfg = ops->mmio_read32(ops->ctx, XR_USB_BLK_DWC3, XR_DWC3_GUSB2PHYCFG0);
+    u2cfg &= ~(XR_DWC3_GUSB2PHYCFG_SUSPHY | XR_DWC3_GUSB2PHYCFG_ENBLSLPM);
+    ops->mmio_write32(ops->ctx, XR_USB_BLK_DWC3, XR_DWC3_GUSB2PHYCFG0, u2cfg | XR_DWC3_GUSB2PHYCFG_PHYSOFTRST);
+
+    uint32_t u3ctl = ops->mmio_read32(ops->ctx, XR_USB_BLK_DWC3, XR_DWC3_GUSB3PIPECTL0);
+    u3ctl &= ~XR_DWC3_GUSB3PIPECTL_SUSPHY;
+    ops->mmio_write32(ops->ctx, XR_USB_BLK_DWC3, XR_DWC3_GUSB3PIPECTL0, u3ctl | XR_DWC3_GUSB3PIPECTL_PHYSOFTRST);
+    ops->delay_us(ops->ctx, 2000u);
+
+    ops->mmio_write32(ops->ctx, XR_USB_BLK_DWC3, XR_DWC3_GUSB2PHYCFG0, u2cfg & ~XR_DWC3_GUSB2PHYCFG_PHYSOFTRST);
+    ops->mmio_write32(ops->ctx, XR_USB_BLK_DWC3, XR_DWC3_GUSB3PIPECTL0, u3ctl & ~XR_DWC3_GUSB3PIPECTL_PHYSOFTRST);
+    ops->delay_us(ops->ctx, 2000u);
+
+    reg = ops->mmio_read32(ops->ctx, XR_USB_BLK_DWC3, XR_DWC3_GCTL);
+    reg &= ~XR_DWC3_GCTL_CORESOFTRESET;
+    reg |= XR_DWC3_GCTL_DSBLCLKGTNG;
+    reg = (reg & ~XR_DWC3_GCTL_PRTCAPDIR_MASK) | (XR_DWC3_GCTL_PRTCAP_DEVICE << XR_DWC3_GCTL_PRTCAPDIR_SHIFT);
+    ops->mmio_write32(ops->ctx, XR_USB_BLK_DWC3, XR_DWC3_GCTL, reg);
+    ops->delay_us(ops->ctx, 1000u);
+
+    /* Mandatory XRING O1 DWC3 quirks (xr-usb-hsphy.c:287-308) */
+    reg = ops->mmio_read32(ops->ctx, XR_USB_BLK_DWC3, XR_DWC3_GBMUCTL);
+    ops->mmio_write32(ops->ctx, XR_USB_BLK_DWC3, XR_DWC3_GBMUCTL, reg & ~XR_DWC3_GBMUCTL_ACTIVE_ID_EN);
+
+    reg = ops->mmio_read32(ops->ctx, XR_USB_BLK_DWC3, XR_DWC3_GUCTL1);
+    reg |= (XR_DWC3_GUCTL1_HW_LPM_HLE_DIS | XR_DWC3_GUCTL1_HW_LPM_CAP_DIS);
+    ops->mmio_write32(ops->ctx, XR_USB_BLK_DWC3, XR_DWC3_GUCTL1, reg);
+
+    u2cfg = ops->mmio_read32(ops->ctx, XR_USB_BLK_DWC3, XR_DWC3_GUSB2PHYCFG0);
+    u2cfg &= ~(XR_DWC3_GUSB2PHYCFG_SUSPHY | XR_DWC3_GUSB2PHYCFG_ENBLSLPM);
+    ops->mmio_write32(ops->ctx, XR_USB_BLK_DWC3, XR_DWC3_GUSB2PHYCFG0, u2cfg);
+
+    u3ctl = ops->mmio_read32(ops->ctx, XR_USB_BLK_DWC3, XR_DWC3_GUSB3PIPECTL0);
+    u3ctl &= ~XR_DWC3_GUSB3PIPECTL_SUSPHY;
+    ops->mmio_write32(ops->ctx, XR_USB_BLK_DWC3, XR_DWC3_GUSB3PIPECTL0, u3ctl);
+
+    state->dwc3_gctl = ops->mmio_read32(ops->ctx, XR_USB_BLK_DWC3, XR_DWC3_GCTL);
+    state->dwc3_gusb2phycfg0 = ops->mmio_read32(ops->ctx, XR_USB_BLK_DWC3, XR_DWC3_GUSB2PHYCFG0);
+    state->dwc3_gusb3pipectl0 = ops->mmio_read32(ops->ctx, XR_USB_BLK_DWC3, XR_DWC3_GUSB3PIPECTL0);
+
+    /* DWC3 Device Soft Reset (DCTL.CSFTRST) now that clocks & Device mode are active */
     uint32_t dctl = ops->mmio_read32(ops->ctx, XR_USB_BLK_DWC3, XR_DWC3_DCTL);
     dctl = (dctl & ~XR_DWC3_DCTL_RUN_STOP) | XR_DWC3_DCTL_CSFTRST;
     ops->mmio_write32(ops->ctx, XR_USB_BLK_DWC3, XR_DWC3_DCTL, dctl);
@@ -223,27 +336,11 @@ static inline XringDwc3Status xring_dwc3_bring_up(
         }
         ops->delay_us(ops->ctx, 50u);
     }
+    state->dwc3_dctl = dctl;
     if (!reset_done) {
         return xring_dwc3_fail(state, XR_DWC3_ERR_CSFTRST_TIMEOUT);
     }
     state->stage = 7u;
-
-    /* Mandatory XRING O1 DWC3 quirks + USB2-HS Device mode */
-    reg = ops->mmio_read32(ops->ctx, XR_USB_BLK_DWC3, XR_DWC3_GBMUCTL);
-    ops->mmio_write32(ops->ctx, XR_USB_BLK_DWC3, XR_DWC3_GBMUCTL, reg & ~XR_DWC3_GBMUCTL_ACTIVE_ID_EN);
-
-    reg = ops->mmio_read32(ops->ctx, XR_USB_BLK_DWC3, XR_DWC3_GCTL);
-    reg |= XR_DWC3_GCTL_DSBLCLKGTNG;
-    reg = (reg & ~XR_DWC3_GCTL_PRTCAPDIR_MASK) | (XR_DWC3_GCTL_PRTCAP_DEVICE << XR_DWC3_GCTL_PRTCAPDIR_SHIFT);
-    ops->mmio_write32(ops->ctx, XR_USB_BLK_DWC3, XR_DWC3_GCTL, reg);
-
-    reg = ops->mmio_read32(ops->ctx, XR_USB_BLK_DWC3, XR_DWC3_GUCTL1);
-    reg |= (XR_DWC3_GUCTL1_HW_LPM_HLE_DIS | XR_DWC3_GUCTL1_HW_LPM_CAP_DIS);
-    ops->mmio_write32(ops->ctx, XR_USB_BLK_DWC3, XR_DWC3_GUCTL1, reg);
-
-    reg = ops->mmio_read32(ops->ctx, XR_USB_BLK_DWC3, XR_DWC3_GUSB2PHYCFG0);
-    reg &= ~(XR_DWC3_GUSB2PHYCFG_SUSPHY | XR_DWC3_GUSB2PHYCFG_ENBLSLPM);
-    ops->mmio_write32(ops->ctx, XR_USB_BLK_DWC3, XR_DWC3_GUSB2PHYCFG0, reg);
 
     /* Configure Event Buffer 0 (non-coherent 64B-aligned DMA buffer) */
     ops->mmio_write32(ops->ctx, XR_USB_BLK_DWC3, XR_DWC3_GEVNTADRLO0, (uint32_t)(cfg->evnt_buf_pa & 0xFFFFFFFFULL));

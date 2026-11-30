@@ -8,6 +8,8 @@
 #include <stdio.h>
 #include <string.h>
 
+static const uint16_t mock_firmware[] = {0x081du, 0xffffu};
+
 typedef struct {
     uint32_t hss1_clkgt0_ro;
     uint32_t hss1_clkgt2_ro;
@@ -22,7 +24,6 @@ typedef struct {
 
     uint32_t usbs_version;
     uint32_t usbs_vbus_sel;
-    uint32_t usbs_star_fix;
     uint32_t usbs_intr_mask;
     uint32_t usbs_ctrl_rst_ro;
     bool     usbs_ctrl_rst_stick_zero;
@@ -30,8 +31,16 @@ typedef struct {
     uint32_t usbs_eusb_en;
     uint32_t usbs_iddq;
     uint32_t usbs_eusb_rst_ro;
+    uint32_t usbs_utmi_clk_force;
+    uint32_t usbs_debug_status;
+    uint32_t usbs_pclk_ready;
     uint32_t usbs_phy_test;
-    uint32_t usbs_combophy_bypass;
+    uint32_t combophy_boot;
+    uint32_t combophy_fw_words;
+    uint32_t combophy_tca_timeout;
+    bool     combophy_released;
+    bool     combophy_power_off;
+    bool     combophy_sram_stuck;
     uint32_t usbs_access_count;
 
     uint32_t dwc3_gctl;
@@ -43,6 +52,7 @@ typedef struct {
     uint32_t dwc3_ver_number;
     uint32_t dwc3_ver_type;
     uint32_t dwc3_gusb2phycfg0;
+    uint32_t dwc3_gusb3pipectl0;
     uint32_t dwc3_gevntadrlo0;
     uint32_t dwc3_gevntadrhi0;
     uint32_t dwc3_gevntsizo0;
@@ -99,6 +109,9 @@ static void mock_hw_init_live_defaults(MockUsbHw *hw)
     hw->dwc3_ver_number  = XR_DWC3_EXPECTED_VER_NUMBER;
     hw->dwc3_ver_type    = XR_DWC3_EXPECTED_VER_TYPE;
     hw->dwc3_gusb2phycfg0 = 0x02102540u; /* SUSPHY(6)=1, ENBLSLPM(8)=1 */
+    hw->dwc3_gusb3pipectl0 = 0x01020002u; /* SUSPHY(17)=1 */
+    hw->usbs_pclk_ready = 1u;
+    hw->combophy_boot = XR_USBS_COMBOPHY_BOOT_MODE_MASK;
     hw->dwc3_dcfg        = 0x00080805u;
     hw->dwc3_dctl        = 0x00F00000u;
     hw->dwc3_dsts        = 0x00420004u; /* DEVCTRLHLT(22)=1 */
@@ -137,16 +150,22 @@ static uint32_t mock_mmio_rd(void *ctx, XringUsbBlock blk, uint32_t off)
         hw->usbs_access_count++;
         switch (off) {
         case XR_USBS_VERSION:           return hw->usbs_version;
+        case XR_USBS_DEBUG_STATUS:      return hw->usbs_debug_status;
+        case XR_USBS_PIPE_MX_PCLK_READY:return hw->usbs_pclk_ready;
         case XR_USBS_VBUS_VALID_CC_SEL: return hw->usbs_vbus_sel;
-        case XR_USBS_STAR_FIX_DISABLE:  return hw->usbs_star_fix;
         case XR_USBS_INTR_MASK:         return hw->usbs_intr_mask;
         case XR_USBS_CTRL_RST_N_RO:     return hw->usbs_ctrl_rst_ro;
         case XR_USBS_PHY_PLL_CPBIAS:    return hw->usbs_pll_cpbias;
         case XR_USBS_EUSB_SOFT_ENABLE:  return hw->usbs_eusb_en;
         case XR_USBS_TEST_IDDQ:         return hw->usbs_iddq;
         case XR_USBS_EUSB_RST_RO:       return hw->usbs_eusb_rst_ro;
+        case XR_USBS_UTMI_CLK_FORCE_EN: return hw->usbs_utmi_clk_force;
         case XR_USBS_PHY_TEST_MODE:     return hw->usbs_phy_test;
-        case XR_USBS_COMBOPHY_BYPASS:   return hw->usbs_combophy_bypass;
+        case XR_USBS_COMBOPHY_POWER_EN:
+            return hw->combophy_power_off ? 0u : XR_USBS_COMBOPHY_POWER_MASK;
+        case XR_USBS_COMBOPHY_SRAM_INIT:
+            return hw->combophy_released && !hw->combophy_sram_stuck;
+        case XR_USBS_COMBOPHY_SRAM_BOOT: return hw->combophy_boot;
         default:                        return 0u;
         }
     case XR_USB_BLK_DWC3:
@@ -161,13 +180,20 @@ static uint32_t mock_mmio_rd(void *ctx, XringUsbBlock blk, uint32_t off)
         case XR_DWC3_USB31_VER_NUMBER: return hw->dwc3_ver_number;
         case XR_DWC3_USB31_VER_TYPE:   return hw->dwc3_ver_type;
         case XR_DWC3_GUSB2PHYCFG0:     return hw->dwc3_gusb2phycfg0;
+        case XR_DWC3_GUSB3PIPECTL0:    return hw->dwc3_gusb3pipectl0;
         case XR_DWC3_GEVNTADRLO0:      return hw->dwc3_gevntadrlo0;
         case XR_DWC3_GEVNTADRHI0:      return hw->dwc3_gevntadrhi0;
         case XR_DWC3_GEVNTSIZ0:        return hw->dwc3_gevntsizo0;
         case XR_DWC3_GEVNTCOUNT0:      return hw->dwc3_gevntcount0;
         case XR_DWC3_DCFG:             return hw->dwc3_dcfg;
         case XR_DWC3_DCTL:
-            if ((hw->dwc3_dctl & XR_DWC3_DCTL_CSFTRST) != 0u && hw->dwc3_csftrst_clear_after > 0) {
+            /* Model real XRING O1 silicon: CSFTRST only self-clears when PHY clocks are un-suspended & Device mode set */
+            if ((hw->dwc3_dctl & XR_DWC3_DCTL_CSFTRST) != 0u && hw->dwc3_csftrst_clear_after > 0 &&
+                (hw->dwc3_gusb2phycfg0 & XR_DWC3_GUSB2PHYCFG_SUSPHY) == 0u &&
+                (hw->dwc3_gusb3pipectl0 & XR_DWC3_GUSB3PIPECTL_SUSPHY) == 0u &&
+                (hw->dwc3_gctl & XR_DWC3_GCTL_DSBLCLKGTNG) != 0u &&
+                (hw->dwc3_gctl & XR_DWC3_GCTL_CORESOFTRESET) == 0u &&
+                ((hw->dwc3_gctl & XR_DWC3_GCTL_PRTCAPDIR_MASK) >> XR_DWC3_GCTL_PRTCAPDIR_SHIFT) == XR_DWC3_GCTL_PRTCAP_DEVICE) {
                 hw->dwc3_csftrst_polls++;
                 if (hw->dwc3_csftrst_polls >= hw->dwc3_csftrst_clear_after) {
                     hw->dwc3_dctl &= ~XR_DWC3_DCTL_CSFTRST;
@@ -187,6 +213,13 @@ static uint32_t mock_mmio_rd(void *ctx, XringUsbBlock blk, uint32_t off)
             return hw->dwc3_dsts;
         default:                       return 0u;
         }
+    case XR_USB_BLK_COMBOPHY_TCA:
+        assert((hw->hss1_rst0_ro & XR_HSS1_RST0_USB_MASK) == XR_HSS1_RST0_USB_MASK);
+        assert(hw->combophy_released && off == XR_USB_TCA_TIMEOUT_REG);
+        return hw->combophy_tca_timeout;
+    case XR_USB_BLK_COMBOPHY_APB:
+    case XR_USB_BLK_COUNT:
+        break;
     }
     return 0u;
 }
@@ -210,9 +243,9 @@ static void mock_mmio_wr(void *ctx, XringUsbBlock blk, uint32_t off, uint32_t va
         hw->usbs_access_count++;
         switch (off) {
         case XR_USBS_VBUS_VALID_CC_SEL: hw->usbs_vbus_sel = val; break;
-        case XR_USBS_STAR_FIX_DISABLE:  hw->usbs_star_fix = val; break;
         case XR_USBS_INTR_MASK:         hw->usbs_intr_mask = val; break;
         case XR_USBS_CTRL_RST_N_W1S:
+            assert(hw->combophy_boot == XR_USBS_COMBOPHY_SRAM_DONE_BIT);
             if (!hw->usbs_ctrl_rst_stick_zero) hw->usbs_ctrl_rst_ro |= val;
             break;
         case XR_USBS_CTRL_RST_N_W1C:    hw->usbs_ctrl_rst_ro &= ~val; break;
@@ -221,8 +254,15 @@ static void mock_mmio_wr(void *ctx, XringUsbBlock blk, uint32_t off, uint32_t va
         case XR_USBS_TEST_IDDQ:         hw->usbs_iddq = val; break;
         case XR_USBS_EUSB_RST_W1S:      hw->usbs_eusb_rst_ro |= val; break;
         case XR_USBS_EUSB_RST_W1C:      hw->usbs_eusb_rst_ro &= ~val; break;
+        case XR_USBS_UTMI_CLK_FORCE_EN: hw->usbs_utmi_clk_force = val; break;
         case XR_USBS_PHY_TEST_MODE:     hw->usbs_phy_test = val; break;
-        case XR_USBS_COMBOPHY_BYPASS:   hw->usbs_combophy_bypass = val; break;
+        case XR_USBS_COMBOPHY_RESET_W1C: hw->combophy_released = (val == 1u); break;
+        case XR_USBS_COMBOPHY_SRAM_BOOT:
+            if (val & XR_USBS_COMBOPHY_SRAM_DONE_BIT) {
+                assert(hw->combophy_fw_words == sizeof(mock_firmware) / sizeof(mock_firmware[0]));
+            }
+            hw->combophy_boot = val;
+            break;
         default: break;
         }
         break;
@@ -233,6 +273,7 @@ static void mock_mmio_wr(void *ctx, XringUsbBlock blk, uint32_t off, uint32_t va
         case XR_DWC3_GUCTL1:        hw->dwc3_guctl1 = val; break;
         case XR_DWC3_GBMUCTL:       hw->dwc3_gbmuctl = val; break;
         case XR_DWC3_GUSB2PHYCFG0:  hw->dwc3_gusb2phycfg0 = val; break;
+        case XR_DWC3_GUSB3PIPECTL0: hw->dwc3_gusb3pipectl0 = val; break;
         case XR_DWC3_GEVNTADRLO0:   hw->dwc3_gevntadrlo0 = val; break;
         case XR_DWC3_GEVNTADRHI0:   hw->dwc3_gevntadrhi0 = val; break;
         case XR_DWC3_GEVNTSIZ0:     hw->dwc3_gevntsizo0 = val; break;
@@ -247,6 +288,19 @@ static void mock_mmio_wr(void *ctx, XringUsbBlock blk, uint32_t off, uint32_t va
         case XR_DWC3_DEVTEN:        hw->dwc3_devten = val; break;
         default: break;
         }
+        break;
+    case XR_USB_BLK_COMBOPHY_TCA:
+        assert(off == XR_USB_TCA_TIMEOUT_REG);
+        hw->combophy_tca_timeout = val;
+        break;
+    case XR_USB_BLK_COMBOPHY_APB:
+        assert(hw->combophy_released && !hw->combophy_sram_stuck);
+        assert(hw->combophy_fw_words < sizeof(mock_firmware) / sizeof(mock_firmware[0]));
+        assert(off == XR_USB_COMBOPHY_FW_OFFSET + 4u * hw->combophy_fw_words);
+        assert(val == mock_firmware[hw->combophy_fw_words]);
+        ++hw->combophy_fw_words;
+        break;
+    case XR_USB_BLK_COUNT:
         break;
     }
 }
@@ -326,6 +380,8 @@ static void test_golden_bringup_and_quiesce(void)
     XringDwc3Config cfg = {
         .evnt_buf_pa = 0x123456780ULL,
         .evnt_buf_size = 4096u,
+        .combophy_firmware = mock_firmware,
+        .combophy_words = sizeof(mock_firmware) / sizeof(mock_firmware[0]),
         .configure_ptn3222 = true,
         .enable_acpu_irq = false,
         .assert_run_stop = true,
@@ -358,14 +414,15 @@ static void test_golden_bringup_and_quiesce(void)
         assert(hw.ptn_write_log_val[i] == kXringPtn3222DeviceTune[i].val);
     }
 
-    /* Verify USB_SCTRL USB2-only bypass + VBUS valid + eUSB enable + ctrl reset */
+    /* Verify ComboPHY SRAM boot, eUSB enable, VBUS and controller reset. */
     assert((hw.usbs_iddq & 1u) == 0u);
     assert((hw.usbs_phy_test & XR_USBS_PHY_TEST_PWRDN_BIT) == 0u);
     assert((hw.usbs_pll_cpbias & XR_USBS_PLL_CPBIAS_MASK) == 0u);
     assert((hw.usbs_eusb_rst_ro & 1u) == 0u);
     assert((hw.usbs_eusb_en & 1u) == 1u);
-    assert((hw.usbs_combophy_bypass & XR_USBS_COMBOPHY_BYPASS_U2ONLY) == XR_USBS_COMBOPHY_BYPASS_U2ONLY);
-    assert((hw.usbs_star_fix & XR_USBS_STAR_DECOUPLE_U3_BIT) != 0u);
+    assert((hw.usbs_utmi_clk_force & 1u) == 1u);
+    assert(hw.combophy_tca_timeout == XR_USB_TCA_TIMEOUT_MASK);
+    assert(hw.combophy_boot == XR_USBS_COMBOPHY_SRAM_DONE_BIT);
     assert((hw.usbs_vbus_sel & XR_USBS_VBUS_SEL_BIT) == 0u);
     assert((hw.usbs_vbus_sel & XR_USBS_VBUS_CC_BIT) != 0u);
     assert((hw.usbs_ctrl_rst_ro & 1u) == 1u);
@@ -379,7 +436,8 @@ static void test_golden_bringup_and_quiesce(void)
     assert(((hw.dwc3_gctl & XR_DWC3_GCTL_PRTCAPDIR_MASK) >> XR_DWC3_GCTL_PRTCAPDIR_SHIFT) == XR_DWC3_GCTL_PRTCAP_DEVICE);
     assert((hw.dwc3_guctl1 & (XR_DWC3_GUCTL1_HW_LPM_HLE_DIS | XR_DWC3_GUCTL1_HW_LPM_CAP_DIS)) ==
            (XR_DWC3_GUCTL1_HW_LPM_HLE_DIS | XR_DWC3_GUCTL1_HW_LPM_CAP_DIS));
-    assert((hw.dwc3_gusb2phycfg0 & (XR_DWC3_GUSB2PHYCFG_SUSPHY | XR_DWC3_GUSB2PHYCFG_ENBLSLPM)) == 0u);
+    assert((hw.dwc3_gusb2phycfg0 & (XR_DWC3_GUSB2PHYCFG_SUSPHY | XR_DWC3_GUSB2PHYCFG_ENBLSLPM | XR_DWC3_GUSB2PHYCFG_PHYSOFTRST)) == 0u);
+    assert((hw.dwc3_gusb3pipectl0 & (XR_DWC3_GUSB3PIPECTL_SUSPHY | XR_DWC3_GUSB3PIPECTL_PHYSOFTRST)) == 0u);
     assert(hw.dwc3_gevntadrlo0 == 0x23456780u);
     assert(hw.dwc3_gevntadrhi0 == 0x00000001u);
     assert(hw.dwc3_gevntsizo0 == (4096u | XR_DWC3_GEVNTSIZ_INTMASK)); /* polled mode masks IRQ */
@@ -407,6 +465,8 @@ static void test_lpis_idle_exit_and_timeout(void)
     XringDwc3Config cfg = {
         .evnt_buf_pa = 0x110000000ULL,
         .evnt_buf_size = 4096u,
+        .combophy_firmware = mock_firmware,
+        .combophy_words = sizeof(mock_firmware) / sizeof(mock_firmware[0]),
         .configure_ptn3222 = false,
         .enable_acpu_irq = true,
         .assert_run_stop = false,
@@ -439,6 +499,8 @@ static void test_gate_failures_never_touch_downstream(void)
     XringDwc3Config cfg = {
         .evnt_buf_pa = 0x110000000ULL,
         .evnt_buf_size = 4096u,
+        .combophy_firmware = mock_firmware,
+        .combophy_words = sizeof(mock_firmware) / sizeof(mock_firmware[0]),
         .configure_ptn3222 = true,
         .enable_acpu_irq = false,
         .assert_run_stop = false,
@@ -503,6 +565,8 @@ static void test_remaining_error_branches(void)
     XringDwc3Config cfg = {
         .evnt_buf_pa = 0x110000000ULL,
         .evnt_buf_size = 4096u,
+        .combophy_firmware = mock_firmware,
+        .combophy_words = sizeof(mock_firmware) / sizeof(mock_firmware[0]),
         .configure_ptn3222 = true,
         .enable_acpu_irq = false,
         .assert_run_stop = true,
@@ -537,6 +601,16 @@ static void test_remaining_error_branches(void)
     memset(&st, 0, sizeof(st));
     assert(xring_dwc3_bring_up(&ops, &cfg, &st) == XR_DWC3_ERR_SCTRL_DEAD);
     assert(hw.dwc3_access_count == 0u);
+
+    mock_hw_init_live_defaults(&hw);
+    hw.combophy_power_off = true;
+    assert(xring_dwc3_bring_up(&ops, &cfg, &st) == XR_DWC3_ERR_COMBOPHY_POWER);
+    assert(hw.dwc3_access_count == 0u && hw.combophy_fw_words == 0u);
+
+    mock_hw_init_live_defaults(&hw);
+    hw.combophy_sram_stuck = true;
+    assert(xring_dwc3_bring_up(&ops, &cfg, &st) == XR_DWC3_ERR_COMBOPHY_SRAM);
+    assert(hw.dwc3_access_count == 0u && hw.combophy_fw_words == 0u);
 
     /* 5. quiesce() halt timeout returns XR_DWC3_ERR_HALT_TIMEOUT */
     mock_hw_init_live_defaults(&hw);
