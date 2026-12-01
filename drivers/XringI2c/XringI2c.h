@@ -34,6 +34,12 @@ public:
     /* Single 8-bit register read: START + addr(W) + reg + RESTART + addr(R) + val + STOP. */
     bool readReg8(uint8_t addr7, uint8_t reg, uint8_t *outVal);
 
+    /* Multi-byte register read (1..64 bytes): START + addr(W) + reg + RESTART + addr(R) + N bytes + STOP. */
+    bool readBlock(uint8_t addr7, uint8_t reg, uint8_t *outBuf, size_t len);
+
+    /* 16-bit little-endian register read (TI bq27z561 SMBus word read). */
+    bool readWord16LE(uint8_t addr7, uint8_t reg, uint16_t *outVal);
+
     /* Single 8-bit register write: START + addr(W) + reg + val + STOP. */
     bool writeReg8(uint8_t addr7, uint8_t reg, uint8_t val);
 

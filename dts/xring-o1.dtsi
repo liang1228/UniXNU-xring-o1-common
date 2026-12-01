@@ -190,6 +190,22 @@
             status = "disabled";
         };
 
+        /* Non-secure PERI_IOM pinmux tile (strictly capped to ioc-non-secure-size = 0x800). */
+        peri_iom: syscon@ec130000 {
+            compatible = "xring,o1-peri-iom";
+            unixnu,adt-name = "peri-iom";
+            reg = <0x0 0xec130000 0x0 0x800>;
+            status = "disabled";
+        };
+
+        /* Non-secure SPMI controller (Ch1 +0x20, PMIC USID 0x0F, addr < 0x2000; verified live 0-trap). */
+        spmi: spmi@e0001000 {
+            compatible = "xring,spmi-controller";
+            unixnu,adt-name = "spmi";
+            reg = <0x0 0xe0001000 0x0 0x1000>;
+            status = "disabled";
+        };
+
         /* All 6 XRING O1 custom DW APB GPIO banks (verified live 0-trap VER=0x3231352a in Stage-7A). */
         gpio0: gpio@e000c000 {
             compatible = "xring,dw-apb-gpio";
@@ -262,7 +278,45 @@
             status = "disabled";
         };
 
-        /* Non-secure USB2-HS subsystem (all 4 MMIO blocks verified live 0-trap in Stage-7I). */
+        /* Non-secure DW APB I2C6 (SC6601A sub-PMIC @ 0x61), I2C9 (bq27z561 slave @ 0x55),
+         * I2C10 (Nanosic 8030 Pogo @ 0x4C), I2C20 (bq27z561 master @ 0x55, PERI_CRG bit 14). */
+        i2c6: i2c@ec106000 {
+            compatible = "xring,dw-apb-i2c", "snps,designware-i2c";
+            unixnu,adt-name = "i2c6";
+            reg = <0x0 0xec106000 0x0 0x1000>;
+            clock-frequency = <400000>;
+            interrupts = <0 133 4>;
+            status = "disabled";
+        };
+
+        i2c9: i2c@ec109000 {
+            compatible = "xring,dw-apb-i2c", "snps,designware-i2c";
+            unixnu,adt-name = "i2c9";
+            reg = <0x0 0xec109000 0x0 0x1000>;
+            clock-frequency = <400000>;
+            interrupts = <0 137 4>;
+            status = "disabled";
+        };
+
+        i2c10: i2c@ec10a000 {
+            compatible = "xring,dw-apb-i2c", "snps,designware-i2c";
+            unixnu,adt-name = "i2c10";
+            reg = <0x0 0xec10a000 0x0 0x1000>;
+            clock-frequency = <400000>;
+            interrupts = <0 138 4>;
+            status = "disabled";
+        };
+
+        i2c20: i2c@ec10e000 {
+            compatible = "xring,dw-apb-i2c", "snps,designware-i2c";
+            unixnu,adt-name = "i2c20";
+            reg = <0x0 0xec10e000 0x0 0x1000>;
+            clock-frequency = <400000>;
+            interrupts = <0 142 4>;
+            status = "disabled";
+        };
+
+        /* Non-secure USB subsystem. */
         hss1_crg: clock-controller@e1a83000 {
             compatible = "xring,o1-hss1-crg";
             unixnu,adt-name = "hss1-crg";
@@ -281,6 +335,20 @@
             compatible = "xring,o1-usb-sctrl";
             unixnu,adt-name = "usb-sctrl";
             reg = <0x0 0xe1890000 0x0 0x1000>;
+            status = "disabled";
+        };
+
+        usb_combophy_apb: phy@e1800000 {
+            compatible = "xring,o1-usb-combophy-apb";
+            unixnu,adt-name = "usb-combophy-apb";
+            reg = <0x0 0xe1800000 0x0 0x40000>;
+            status = "disabled";
+        };
+
+        usb_combophy_tca: syscon@e1840000 {
+            compatible = "xring,o1-usb-combophy-tca";
+            unixnu,adt-name = "usb-combophy-tca";
+            reg = <0x0 0xe1840000 0x0 0x10000>;
             status = "disabled";
         };
 

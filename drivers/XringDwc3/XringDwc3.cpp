@@ -9,6 +9,7 @@
 
 #include "XringDwc3.h"
 #include "XringDwc3Core.h"
+#include "XringUsbComboFirmware.h"
 #include "XringGpio.h"
 #include "XringI2c.h"
 
@@ -31,10 +32,10 @@ constexpr uint32_t kEventBufBytes = 4096u;
 constexpr uint64_t kDmaMask64Aligned = 0x0000000FFFFFFFC0ULL;
 
 struct XringDwc3Context {
-    IOMemoryMap *maps[4] = {nullptr, nullptr, nullptr, nullptr};
-    uintptr_t bases[4]   = {0u, 0u, 0u, 0u};
-    uint64_t pas[4]      = {0u, 0u, 0u, 0u};
-    uint64_t sizes[4]    = {0u, 0u, 0u, 0u};
+    IOMemoryMap *maps[XR_USB_BLK_COUNT] = {};
+    uintptr_t bases[XR_USB_BLK_COUNT] = {};
+    uint64_t pas[XR_USB_BLK_COUNT] = {};
+    uint64_t sizes[XR_USB_BLK_COUNT] = {};
 
     XringI2cBus i2c12;
     IOBufferMemoryDescriptor *evntDesc = nullptr;
@@ -141,7 +142,7 @@ uint32_t cbMmioRead32(void *ctx, XringUsbBlock blk, uint32_t off)
 {
     auto *u = static_cast<XringDwc3Context *>(ctx);
     size_t idx = static_cast<size_t>(blk);
-    if (idx >= 4u || u->bases[idx] == 0u || (static_cast<uint64_t>(off) + 4u) > u->sizes[idx]) {
+    if (idx >= XR_USB_BLK_COUNT || u->bases[idx] == 0u || (static_cast<uint64_t>(off) + 4u) > u->sizes[idx]) {
         return 0u;
     }
     return mmioRd32(u->bases[idx] + off);
@@ -151,7 +152,7 @@ void cbMmioWrite32(void *ctx, XringUsbBlock blk, uint32_t off, uint32_t val)
 {
     auto *u = static_cast<XringDwc3Context *>(ctx);
     size_t idx = static_cast<size_t>(blk);
-    if (idx >= 4u || u->bases[idx] == 0u || (static_cast<uint64_t>(off) + 4u) > u->sizes[idx]) {
+    if (idx >= XR_USB_BLK_COUNT || u->bases[idx] == 0u || (static_cast<uint64_t>(off) + 4u) > u->sizes[idx]) {
         return;
     }
     mmioWr32(u->bases[idx] + off, val);
@@ -219,7 +220,7 @@ void releaseResources()
         gUsb.evntPa = 0u;
         gUsb.evntVa = nullptr;
     }
-    for (size_t i = 0; i < 4u; i++) {
+    for (size_t i = 0; i < XR_USB_BLK_COUNT; i++) {
         if (gUsb.maps[i] != nullptr) {
             gUsb.maps[i]->release();
             gUsb.maps[i] = nullptr;
@@ -251,8 +252,10 @@ extern "C" bool xring_dwc3_boot_init(void)
     if (!mapBlockFromAdt(XR_USB_BLK_HSS1_CRG, "/arm-io/hss1-crg", 0x40u) ||
         !mapBlockFromAdt(XR_USB_BLK_LPIS_ACTRL, "/arm-io/lpis-actrl", 0x500u) ||
         !mapBlockFromAdt(XR_USB_BLK_USB_SCTRL, "/arm-io/usb-sctrl", 0x300u) ||
-        !mapBlockFromAdt(XR_USB_BLK_DWC3, "/arm-io/dwc3", 0xD000u)) {
-        kprintf("[XRING_DWC3] skipped (missing /arm-io/{hss1-crg,lpis-actrl,usb-sctrl,dwc3} in ADT)\n");
+        !mapBlockFromAdt(XR_USB_BLK_DWC3, "/arm-io/dwc3", 0xD000u) ||
+        !mapBlockFromAdt(XR_USB_BLK_COMBOPHY_APB, "/arm-io/usb-combophy-apb", XR_USB_COMBOPHY_APB_SIZE) ||
+        !mapBlockFromAdt(XR_USB_BLK_COMBOPHY_TCA, "/arm-io/usb-combophy-tca", XR_USB_TCA_TIMEOUT_REG + 4u)) {
+        kprintf("[XRING_DWC3] skipped (missing USB register window in ADT)\n");
         releaseResources();
         return false;
     }
@@ -292,6 +295,8 @@ extern "C" bool xring_dwc3_boot_init(void)
     XringDwc3Config cfg = {};
     cfg.evnt_buf_pa = gUsb.evntPa;
     cfg.evnt_buf_size = kEventBufBytes;
+    cfg.combophy_firmware = g_combophy_firmware;
+    cfg.combophy_words = sizeof(g_combophy_firmware) / sizeof(g_combophy_firmware[0]);
     cfg.configure_ptn3222 = hasPtnPath;
     cfg.enable_acpu_irq = false; /* Polled bring-up until AppleUSBXDCI GIC SPI 48 bridge */
     cfg.assert_run_stop = (runArg != 0u);
@@ -306,6 +311,13 @@ extern "C" bool xring_dwc3_boot_init(void)
                 gUsb.state.sctrl_version,
                 gUsb.state.dwc3_ver_number,
                 gUsb.state.ptn_chip_id);
+        kprintf("[XRING_DWC3_DBG] dbg=0x%x pclk=0x%x gctl=0x%08x u2=0x%08x u3=0x%08x dctl=0x%08x\n",
+                gUsb.state.sctrl_debug,
+                gUsb.state.sctrl_pclk_ready,
+                gUsb.state.dwc3_gctl,
+                gUsb.state.dwc3_gusb2phycfg0,
+                gUsb.state.dwc3_gusb3pipectl0,
+                gUsb.state.dwc3_dctl);
         return false;
     }
 

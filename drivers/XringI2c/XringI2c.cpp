@@ -313,40 +313,78 @@ bool XringI2cBus::prepareTransfer(uint8_t addr7)
 
 bool XringI2cBus::readReg8(uint8_t addr7, uint8_t reg, uint8_t *outVal)
 {
-    if (!ready_ || outVal == nullptr) {
+    return readBlock(addr7, reg, outVal, 1u);
+}
+
+bool XringI2cBus::readWord16LE(uint8_t addr7, uint8_t reg, uint16_t *outVal)
+{
+    if (outVal == nullptr) {
+        return false;
+    }
+    uint8_t buf[2] = {};
+    if (!readBlock(addr7, reg, buf, 2u)) {
+        return false;
+    }
+    *outVal = static_cast<uint16_t>(buf[0]) | (static_cast<uint16_t>(buf[1]) << 8);
+    return true;
+}
+
+bool XringI2cBus::readBlock(uint8_t addr7, uint8_t reg, uint8_t *outBuf, size_t len)
+{
+    if (!ready_ || outBuf == nullptr || len == 0u || len > 64u) {
         return false;
     }
     IOLockLock(lock_);
 
     bool ok = false;
     if (prepareTransfer(addr7)) {
-        /* Phase 1: write register index (no STOP); Phase 2: RESTART + READ + STOP. */
+        /* Phase 1: write register index (no STOP); Phase 2: RESTART + len READs + STOP on final byte. */
         write32(kRegDataCmd, static_cast<uint32_t>(reg));
-        write32(kRegDataCmd, kCmdRead | kCmdRestart | kCmdStop);
 
-        bool gotByte = false;
-        for (uint32_t elapsed = 0; elapsed < kTimeoutUs; elapsed += 10u) {
+        size_t txIssued = 0u;
+        size_t rxReceived = 0u;
+        bool aborted = false;
+        uint32_t totalBudgetUs = kTimeoutUs + static_cast<uint32_t>(len) * 2000u;
+        uint32_t elapsed = 0u;
+
+        while (rxReceived < len && elapsed < totalBudgetUs) {
             uint32_t raw = read32(kRegRawIntrStat);
             if ((raw & kIntrTxAbrt) != 0u) {
                 lastAbortSource_ = read32(kRegTxAbrtSrc);
                 (void)read32(kRegClrTxAbrt);
+                aborted = true;
                 break;
             }
-            if ((read32(kRegStatus) & kStatRfnf) != 0u) {
-                *outVal = static_cast<uint8_t>(read32(kRegDataCmd) & 0xFFu);
-                gotByte = true;
-                break;
+            /* Keep <= 8 reads in flight so TX/RX FIFOs never overflow on 16-entry DW APB I2C. */
+            while (txIssued < len && (txIssued - rxReceived) < 8u) {
+                uint32_t cmd = kCmdRead;
+                if (txIssued == 0u) {
+                    cmd |= kCmdRestart;
+                }
+                if (txIssued + 1u == len) {
+                    cmd |= kCmdStop;
+                }
+                write32(kRegDataCmd, cmd);
+                txIssued++;
             }
-            IODelay(10);
+            bool gotAny = false;
+            while (rxReceived < len && (read32(kRegStatus) & kStatRfnf) != 0u) {
+                outBuf[rxReceived++] = static_cast<uint8_t>(read32(kRegDataCmd) & 0xFFu);
+                gotAny = true;
+            }
+            if (!gotAny && rxReceived < len) {
+                IODelay(10);
+                elapsed += 10u;
+            }
         }
 
-        if (gotByte) {
-            for (uint32_t elapsed = 0; elapsed < kTimeoutUs; elapsed += 10u) {
+        if (!aborted && rxReceived == len) {
+            for (uint32_t stopElapsed = 0u; stopElapsed < kTimeoutUs; stopElapsed += 10u) {
                 uint32_t raw = read32(kRegRawIntrStat);
                 if ((raw & kIntrTxAbrt) != 0u) {
                     lastAbortSource_ = read32(kRegTxAbrtSrc);
                     (void)read32(kRegClrTxAbrt);
-                    gotByte = false;
+                    aborted = true;
                     break;
                 }
                 if ((raw & kIntrStopDet) != 0u && (read32(kRegStatus) & kStatMstActivity) == 0u) {
