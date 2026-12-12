@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SRC="/mnt/e/workspace/projects/unixnu-violin/source/UniXNU-xring-o1-common/drivers/XringMaliCsf"
-OUT="/opt/unixnu-out/stage9-gpu/stage9b1-tdd"
+SRC="<repo-root>/source/UniXNU-xring-o1-common/drivers/XringMaliCsf"
+OUT="<out-dir>"
 mkdir -p "$OUT"
 
 echo "=== Host TDD Build & Run (ASan + UBSan) ==="
@@ -14,8 +14,8 @@ PATH="/usr/bin:/bin" gcc -std=c11 -O2 -Wall -Wextra -Werror \
     "$SRC/tests/test_xring_mali_csf_core.c" \
     -o "$OUT/test_core"
 
-if [ -f "/opt/unixnu-out/stage9-gpu/firmware/mali_csffw.bin" ]; then
-    "$OUT/test_core" "/opt/unixnu-out/stage9-gpu/firmware/mali_csffw.bin"
+if [ -f "<out-dir>" ]; then
+    "$OUT/test_core" "<out-dir>"
 else
     "$OUT/test_core"
 fi

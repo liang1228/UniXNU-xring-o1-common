@@ -102,14 +102,26 @@ static inline bool shng_gpt_type_nonzero(const uint8_t guid[16])
 
 static inline bool shng_utf16le_equals_ascii(const uint8_t *u16, size_t max_chars, const char *ascii)
 {
-    size_t i = 0;
-    for (; i < max_chars; i++) {
-        uint16_t ch = (uint16_t)u16[i * 2] | ((uint16_t)u16[i * 2 + 1] << 8);
-        uint8_t a = (uint8_t)ascii[i];
-        if (ch == 0u && a == 0u) return true;
-        if (ch != (uint16_t)a) return false;
+    size_t len = 0;
+    while (len <= max_chars && ascii[len] != '\0') {
+        len++;
     }
-    return ascii[max_chars] == '\0';
+    if (len > max_chars) {
+        return false;
+    }
+    for (size_t i = 0; i < len; i++) {
+        uint16_t ch = (uint16_t)u16[i * 2] | ((uint16_t)u16[i * 2 + 1] << 8);
+        if (ch != (uint16_t)(uint8_t)ascii[i]) {
+            return false;
+        }
+    }
+    if (len < max_chars) {
+        uint16_t term = (uint16_t)u16[len * 2] | ((uint16_t)u16[len * 2 + 1] << 8);
+        if (term != 0u) {
+            return false;
+        }
+    }
+    return true;
 }
 
 /*

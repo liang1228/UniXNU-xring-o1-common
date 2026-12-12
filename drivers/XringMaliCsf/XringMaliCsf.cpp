@@ -7,7 +7,7 @@
  *   - Reuses freestanding Host-TDD-tested pure C11 cores:
  *       XringMaliCsfRegs.h, XringMaliCsfCore.c, XringMaliCsfKmdCore.c, XringMaliCsfABI.h
  *   - OEM firmware (mali_csffw.bin) is NEVER stored in Git; linked from build-local
- *     /opt/unixnu-out/ via strong MaliCsfFwBlob.o overriding weak 0-byte fallback symbols.
+ *     build-local output directory via strong MaliCsfFwBlob.o overriding weak 0-byte fallback symbols.
  *   - TrustZone firewall guard (PRJ-060): NEVER accesses >= +0x800 in PERI_CRG or LPCTRL_GPU.
  *   - COHERENCY_NONE (0x1f): WC 16 KiB buffers + dmb osh / dsb oshst + explicit dcacheCivac
  *     / flush_dcache64 sync for host-imported (VK_EXT_external_memory_host / IOSurface) BOs.
@@ -58,7 +58,7 @@ void xring_mali_accelerator_static_init(void) __asm__("__GLOBAL__sub_I_XringMali
 IOService *xring_mali_accelerator_allocate(void);
 unsigned xring_mali_accelerator_instance_size(void);
 
-/* Weak OEM CSF firmware fallback overridden by build-local MaliCsfFwBlob.o in /opt/unixnu-out/ */
+/* Weak OEM CSF firmware fallback overridden by build-local MaliCsfFwBlob.o */
 __attribute__((weak)) extern const uint8_t xring_mali_fw_blob[1] = {0};
 __attribute__((weak)) extern const uint32_t xring_mali_fw_size = 0u;
 

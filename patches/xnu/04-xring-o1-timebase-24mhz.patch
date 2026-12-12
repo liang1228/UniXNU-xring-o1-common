@@ -1,0 +1,201 @@
+diff -ruN a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -496,9 +496,15 @@
+  *
+  */
+ 
++extern uint32_t ml_timebase_scale_num, ml_timebase_scale_den;
++
+ uint8_t
+ user_timebase_type(void)
+ {
++	/* Scaled timebase (38.4 MHz -> 24.0 MHz = 5/8): userspace uses the mach_absolute_time trap. */
++	if (ml_timebase_scale_num != ml_timebase_scale_den) {
++		return USER_TIMEBASE_NONE;
++	}
+ #if HAS_ACNTVCT
+ 	return USER_TIMEBASE_NOSPEC_APPLE;
+ #elif HAS_APPLE_GENERIC_TIMER
+@@ -2469,20 +2475,73 @@
+ #endif
+ 
+ /*
++ * Wave 2.7 (violin 38.4 MHz -> 24.0 MHz = 5/8): division-free Mach timebase scaling
++ * matching official UniXNU timebase-hz + kperf-timebase-scale-no-division.
++ */
++#define TIMEBASE_SCALE_NO_SHIFT 64u
++uint32_t ml_timebase_scale_num = 1u, ml_timebase_scale_den = 1u;
++uint32_t ml_timebase_scale_den_shift = 0u;
++uint64_t ml_timebase_scale_num_inverse = 0ULL;
++
++static inline bool
++timebase_scaled(void)
++{
++	return ml_timebase_scale_num != ml_timebase_scale_den;
++}
++
++/* floor(counter * num / den), overflow-free across all 64-bit counters. */
++static inline uint64_t
++timebase_from_counter(uint64_t counter)
++{
++	const uint64_t num = ml_timebase_scale_num, den = ml_timebase_scale_den;
++	const uint32_t shift = ml_timebase_scale_den_shift;
++
++	if (__probable(num == den)) {
++		return counter;
++	}
++	if (__probable(shift != TIMEBASE_SCALE_NO_SHIFT)) {
++		return (counter >> shift) * num + (((counter & (den - 1ULL)) * num) >> shift);
++	}
++	return counter / den * num + counter % den * num / den;
++}
++
++/* ceil(dec_value * den / num) without division: timer fires at/after deadline, never early. */
++static inline uint64_t
++timebase_decrementer_to_counter(uint32_t dec_value)
++{
++	const uint64_t num = ml_timebase_scale_num, den = ml_timebase_scale_den;
++	const uint64_t inverse = ml_timebase_scale_num_inverse;
++	const uint64_t ticks = (uint64_t)dec_value * den + num - 1ULL;
++
++	if (__probable(inverse != 0ULL)) {
++		return (uint64_t)(((__uint128_t)ticks * inverse) >> 64);
++	}
++	return ticks / num;
++}
++
++/*
+  * Assumes fiq, irq disabled.
+  */
+ void
+ ml_set_decrementer(uint32_t dec_value)
+ {
+ 	cpu_data_t      *cdp = getCpuDatap();
++	uint64_t        counter_value = dec_value;
+ 
+ 	assert(ml_get_interrupts_enabled() == FALSE);
+ 	cdp->cpu_decrementer = dec_value;
+ 
++	if (timebase_scaled()) {
++		counter_value = timebase_decrementer_to_counter(dec_value);
++		if (counter_value > 0x7fffffffULL) {
++			counter_value = 0x7fffffffULL;
++		}
++	}
++
+ 	if (cdp->cpu_set_decrementer_func) {
+-		cdp->cpu_set_decrementer_func(dec_value);
++		cdp->cpu_set_decrementer_func((uint32_t)counter_value);
+ 	} else {
+-		__builtin_arm_wsr64(KERNEL_CNTV_TVAL_EL0, (uint64_t)dec_value);
++		__builtin_arm_wsr64(KERNEL_CNTV_TVAL_EL0, counter_value);
+ 	}
+ }
+ 
+@@ -2493,7 +2552,7 @@
+ static inline uint64_t
+ speculative_timebase(void)
+ {
+-	return __builtin_arm_rsr64(KERNEL_CNTVCT_EL0);
++	return timebase_from_counter(__builtin_arm_rsr64(KERNEL_CNTVCT_EL0));
+ }
+ 
+ /**
+@@ -2505,7 +2564,7 @@
+ nonspeculative_timebase(void)
+ {
+ #if   __ARM_ARCH_8_6__
+-	return __builtin_arm_rsr64(KERNEL_CNTVCTSS_EL0);
++	return timebase_from_counter(__builtin_arm_rsr64(KERNEL_CNTVCTSS_EL0));
+ #else
+ 	// ISB required by ARMV7C.b section B8.1.2 & ARMv8 section D6.1.2
+ 	// "Reads of CNT[PV]CT[_EL0] can occur speculatively and out of order relative
+@@ -2622,6 +2681,11 @@
+ 		assert(wide_val == (uint64_t)dec);
+ 	}
+ 
++	/* Back in timebase ticks; an already-expired (negative) TVAL stays as read. */
++	if (timebase_scaled() && (int32_t)dec > 0) {
++		const uint64_t ticks = timebase_from_counter(dec);
++		dec = ticks > 0x7fffffffULL ? 0x7fffffffu : (uint32_t)ticks;
++	}
+ 	return dec;
+ }
+ 
+@@ -2688,7 +2752,8 @@
+ 	 * If the SOC supports it (and it isn't broken), enable
+ 	 * EL0 access to the timebase registers.
+ 	 */
+-	if (user_timebase_type() != USER_TIMEBASE_NONE) {
++	if (user_timebase_type() != USER_TIMEBASE_NONE || timebase_scaled()) {
++		/* Keep EL0 counter access enabled so direct CNTVCT_EL0 readers do not fault. */
+ 		cntkctl |= (CNTKCTL_EL1_PL0PCTEN | CNTKCTL_EL1_PL0VCTEN);
+ 	}
+ 
+diff -ruN a/pexpert/arm/pe_identify_machine.c b/pexpert/arm/pe_identify_machine.c
+--- a/pexpert/arm/pe_identify_machine.c
++++ b/pexpert/arm/pe_identify_machine.c
+@@ -25,6 +25,54 @@
+ 
+ static uint32_t pe_arm_init_timer(void *args);
+ 
++/*
++ * Wave 2.7: virtual 24 MHz Mach timebase over XRING O1 38.4 MHz counter (5/8).
++ *  - timebase-hz=0: explicit kill-switch (stay unscaled)
++ *  - timebase-hz=<hz>: explicit target frequency (supports QEMU 62.5 MHz smoke test)
++ *  - absent: auto-scale 38.4 MHz -> 24.0 MHz; non-38.4 MHz hosts (QEMU 62.5 MHz) untouched
++ */
++extern uint32_t ml_timebase_scale_num, ml_timebase_scale_den;
++extern uint32_t ml_timebase_scale_den_shift;
++extern uint64_t ml_timebase_scale_num_inverse;
++static void
++native_virtual_timebase(void)
++{
++	uint32_t target = 0u;
++	const uint64_t hardware = gPEClockFrequencyInfo.timebase_frequency_hz;
++	const bool has_arg = PE_parse_boot_argn("timebase-hz", &target, sizeof(target));
++
++	if (hardware == 0ULL) {
++		return;
++	}
++	if (has_arg) {
++		if (target == 0u) {
++			return;
++		}
++	} else if (hardware == 38400000ULL) {
++		target = 24000000u;
++	} else {
++		return;
++	}
++	if ((uint64_t)target == hardware) {
++		return;
++	}
++	uint64_t a = target, b = hardware;
++	while (b != 0ULL) {
++		const uint64_t r = a % b;
++		a = b;
++		b = r;
++	}
++	if (target / a > 0xffffULL || hardware / a > 0xffffULL) {
++		return;
++	}
++	const uint32_t num = (uint32_t)(target / a), den = (uint32_t)(hardware / a);
++	ml_timebase_scale_den_shift = (den & (den - 1u)) == 0u ? (uint32_t)__builtin_ctz(den) : 64u;
++	ml_timebase_scale_num_inverse = num > 1u ? UINT64_MAX / num + 1ULL : 0ULL;
++	ml_timebase_scale_num = num;
++	ml_timebase_scale_den = den;
++	gPEClockFrequencyInfo.timebase_frequency_hz = target;
++}
++
+ 
+ /*
+  * pe_identify_machine:
+@@ -79,6 +127,7 @@
+ 				gPEClockFrequencyInfo.timebase_frequency_hz = *(uint32_t const *)value;
+ 			}
+ 		}
++		native_virtual_timebase();
+ 		gPEClockFrequencyInfo.dec_clock_rate_hz = gPEClockFrequencyInfo.timebase_frequency_hz;
+ 
+ 		/* Find the bus frequency next. */

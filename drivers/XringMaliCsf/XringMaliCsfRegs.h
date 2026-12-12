@@ -4,7 +4,7 @@
  * All addresses and bitfields verified against:
  *   1. references/violin-v-oss (avalon_r49p1-04eac0, xr_ip_regulator_gpc.c,
  *      xr_ip_regulator_core.c, xring_hwspinlock.c, vote_mng_hal.c)
- *   2. Stage-9A-1 & Stage-9A-2 live silicon proofs on violin (0401481180981540)
+ *   2. Stage-9A-1 & Stage-9A-2 live silicon proofs on violin (<device-serial>)
  *
  * TrustZone firewall rule (PRJ-060):
  *   - NEVER access >= +0x800 in PERI_CRG (0xEC001000), GPU_CRG (0xE9E01000),

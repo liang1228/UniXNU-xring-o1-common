@@ -1,6 +1,6 @@
 # XRING O1 SoC Agent Guide
 
-This repository owns shared Xiaomi XRING O1 (`xring-o1`) hardware descriptions, shared kernel configuration fragments, XNU SoC patches, and future shared SoC kits.
+This repository owns shared Xiaomi XRING O1 (`xring-o1`) hardware descriptions, shared kernel configuration fragments, XNU SoC patches, and audited XRING O1 kernel driver cores.
 
 ## Read First
 
@@ -8,11 +8,12 @@ This repository owns shared Xiaomi XRING O1 (`xring-o1`) hardware descriptions, 
 - [SoC support guide](https://unixnu.com/zh/porting/soc-support)
 - [Device tree guide](https://unixnu.com/zh/porting/device-tree)
 - [Component catalog](https://unixnu.com/zh/reference/components) and `UniXNU/components.toml`
-- `soc.toml`, `configs/xring-o1.config`, `dts/xring-o1.dtsi`
+- `soc.toml`, `configs/xring-o1.config`, `dts/xring-o1.dtsi`, `patches/xnu/series`
 
 ## Rules
 
-- Keep board-specific memory ranges, enabled peripherals, reserved memory, firmware paths, and panel/touch/power configuration in device repositories (`UniXNU-violin`), not here.
-- Keep `dts/xring-o1.dtsi` unimplemented peripherals `status = "disabled"` until an audited Darwin driver and board wiring are ready.
-- Never include Qualcomm SM8550 components (`ArmSmmu4K`, `Adreno*`, `Qcom*`) for XRING O1; XRING O1 uses ARM `smmu-v3` and Mali Immortalis-G925 (`avalon_r49p1`).
-- Record exact upstream source commits whenever copying register bases, interrupts, or reset/clock sequences from `Xiaomi_Kernel_OpenSource`.
+- Keep board-specific memory maps, enabled peripherals, firmware hashes (`proprietary-files.txt`), and userspace HALs/tools in device repositories (`UniXNU-violin`).
+- Keep `dts/xring-o1.dtsi` unimplemented peripherals `status = "disabled"` until audited.
+- Never include Qualcomm SM8550 components (`ArmSmmu4K`, `Adreno*`, `Qcom*`) for XRING O1.
+- All kernel driver cores must stay freestanding C11 (`nm -u == empty`, 0 FP/SIMD, 0 `dc ivac`, AArch64 stack `< 2048 B`) and pass `bash scripts/run-host-tdd.sh` before commit.
+- Never commit OEM firmware binaries, personal paths, device serial numbers, or credentials.

@@ -9,10 +9,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "../XringMaliCsfCore.h"
-#include "../XringMaliCsfRegs.h"
-#include "../XringMaliCsfABI.h"
-#include "../XringMaliCsfKmdCore.h"
+#include "XringMaliCsfCore.h"
+#include "XringMaliCsfRegs.h"
+#include "XringMaliCsfABI.h"
+#include "XringMaliCsfKmdCore.h"
 
 static void put_le32(uint8_t *buf, size_t off, uint32_t v) {
     buf[off + 0] = (uint8_t)(v & 0xFFU);

@@ -1,0 +1,22 @@
+--- a/osfmk/kern/thread_policy.c
++++ b/osfmk/kern/thread_policy.c
+@@ -405,6 +405,19 @@
+ 		info = (thread_time_constraint_with_priority_policy_t)policy_info;
+ 
+ 
++		/* XRING O1 (38.4 MHz): iPadOS 27 CoreAudio requests 1200 ticks (50 us @ 24 MHz)
++		 * in configure_thread_for_realtime; promote valid small quantums to min_rt_quantum. */
++		if (info->constraint >= info->computation &&
++		    info->computation > 0 && info->computation < min_rt_quantum) {
++			info->computation = min_rt_quantum;
++			if (info->constraint < min_rt_quantum) {
++				info->constraint = min_rt_quantum;
++			}
++			if (info->period > 0 && info->period < min_rt_quantum) {
++				info->period = min_rt_quantum;
++			}
++		}
++
+ 		if (info->constraint < info->computation ||
+ 		    info->computation > max_rt_quantum ||
+ 		    info->computation < min_rt_quantum) {

@@ -1,3 +1,5 @@
 # XRING O1 XNU patch series (target xnu-12377.121.6).
 01-xring-o1-smp-mpidr-mask.patch
 02-xring-o1-max-cpus-10.patch
+03-xring-o1-thread-policy-rt-fix.patch
+04-xring-o1-timebase-24mhz.patch
