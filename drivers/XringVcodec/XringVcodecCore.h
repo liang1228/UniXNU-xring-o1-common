@@ -270,6 +270,7 @@ extern "C" {
 #define XRING_VCODEC_VCMD_VCE_RDY_MASK      0x0001u
 #define XRING_VCODEC_VCMD_VCD_RDY_MASK      0x0100u
 #define XRING_VCODEC_VCMD_CLRINT_RW1C       0u
+#define XRING_VCODEC_VCMD_CLRINT_VCD_RW1C   1u /* Verified in Android 17 libvpudec.so DWLPrepareCmds@0x581d0 */
 #define XRING_VCODEC_VCMD_IRQ_END           (1u << 0)
 #define XRING_VCODEC_VCMD_IRQ_BUS_ERR       (1u << 1)
 #define XRING_VCODEC_VCMD_IRQ_TIMEOUT       (1u << 2)
@@ -277,12 +278,15 @@ extern "C" {
 #define XRING_VCODEC_VCMD_IRQ_ABORT         (1u << 4)
 
 enum XringVcodecHwMode {
-    XRING_VCODEC_HW_OFF            = 0,
-    XRING_VCODEC_HW_RO_PREFLIGHT   = 1,
-    XRING_VCODEC_HW_PROBE_CYCLE    = 2,
-    XRING_VCODEC_HW_BRIDGE_ACTIVE  = 3,
-    XRING_VCODEC_HW_VDEC_RO_PROBE  = 4,
-    XRING_VCODEC_HW_VDEC_VCMD_DMA  = 5
+    XRING_VCODEC_HW_OFF             = 0,
+    XRING_VCODEC_HW_RO_PREFLIGHT    = 1,
+    XRING_VCODEC_HW_PROBE_CYCLE     = 2,
+    XRING_VCODEC_HW_BRIDGE_ACTIVE   = 3,
+    XRING_VCODEC_HW_VDEC_RO_PROBE   = 4,
+    XRING_VCODEC_HW_VDEC_VCMD_DMA   = 5,
+    XRING_VCODEC_HW_VDEC_H264_IDR   = 6,
+    XRING_VCODEC_HW_VDEC_HEVC8_IDR  = 7,
+    XRING_VCODEC_HW_VDEC_HEVC10_IDR = 8
 };
 
 enum XringVcodecEngine {
@@ -354,7 +358,7 @@ static inline void xring_vcodec_policy_apply(struct XringVcodecPolicy *pol,
                                              uint32_t allow_vdec_optin)
 {
     if (!pol) return;
-    pol->hw_mode = (hw_mode <= (uint32_t)XRING_VCODEC_HW_VDEC_VCMD_DMA)
+    pol->hw_mode = (hw_mode <= (uint32_t)XRING_VCODEC_HW_VDEC_HEVC10_IDR)
                        ? hw_mode
                        : (uint32_t)XRING_VCODEC_HW_OFF;
     pol->is_qemu = (is_qemu != 0u);
@@ -1031,22 +1035,24 @@ static inline int xring_vcodec_vdec_pm_power_off(struct XringVcodecVdecPmFsm *fs
 {
     uint32_t i, limit;
     int first_err = XRING_VCODEC_PM_OK;
+    uint32_t first_fail_stage = 0u;
 
     if (!fsm) return XRING_VCODEC_PM_ERR_INVAL;
     limit = fsm->gpc_poll_limit ? fsm->gpc_poll_limit : 1000u;
 
-    /* 1. Flush AXIFE before gating vdec_core */
+    /* Stage 61: Flush AXIFE before gating vdec_core */
     if (fsm->axife_enabled) {
         if (fsm->ops.axife_ctrl &&
             fsm->ops.axife_ctrl(fsm->ctx, false) != 0 &&
             first_err == XRING_VCODEC_PM_OK) {
             first_err = XRING_VCODEC_PM_ERR_AXIFE;
+            first_fail_stage = 61u;
         }
         fsm->axife_enabled = false;
     }
 
-    /* 2. vdec_core GPC disable + poll PWR_OFF_DONE (NO xsp1 OFF on vdec_core 0x0C,
-     *    matching xr_ip_regulator_gpc.c vdec_core_power_off) */
+    /* Stage 62: vdec_core GPC disable + poll PWR_OFF_DONE (NO xsp1 OFF on vdec_core 0x0C,
+     * matching xr_ip_regulator_gpc.c vdec_core_power_off & Android 17 xring_vdec.ko) */
     if (fsm->vdec_gpc_on || fsm->vdec_core_on) {
         if (!fsm->gpc_was_already_on) {
             fsm->ops.media1_crg_wr32(fsm->ctx, XRING_VCODEC_M1_CRG_GPC_PU_REQ_VDEC,
@@ -1062,6 +1068,7 @@ static inline int xring_vcodec_vdec_pm_power_off(struct XringVcodecVdecPmFsm *fs
             }
             if (i == limit && first_err == XRING_VCODEC_PM_OK) {
                 first_err = XRING_VCODEC_PM_ERR_GPC;
+                first_fail_stage = 62u;
             }
         }
         fsm->vdec_gpc_on = false;
@@ -1069,13 +1076,47 @@ static inline int xring_vcodec_vdec_pm_power_off(struct XringVcodecVdecPmFsm *fs
         fsm->gpc_was_already_on = false;
     }
 
-    /* 3. Release DPU DVFS block cleanly */
+    /* Release DPU DVFS block cleanly */
     if (fsm->dpu_dvfs_bypassed) {
         fsm->ops.media1_crg_wr32(fsm->ctx, XRING_VCODEC_M1_CRG_DPU_DVFS_BYPASS, 0x00010000u);
         fsm->dpu_dvfs_bypassed = false;
     }
 
-    /* 4. Gate non-ALWAYS_ON VDEC clocks + restore DVS bypass */
+    /* Gate 0 Fix (matching Android 17 xring_vdec.ko xring_vdec_power_off):
+     * Unlink TBU0 -> disable media1_smmu -> unlink TCU STRICTLY BEFORE
+     * gating aclk_vdec_axi / pclk_vdec_cfg (MEDIA1_CRG_CLKGT2_W1C = 0x5A),
+     * otherwise TBU0 Q-channel lacks its AXI/CFG clock and QACCEPTN never clears! */
+    /* Stage 63: Unlink media1_smmu_tbu0 */
+    if (fsm->tbu0_linked) {
+        if (fsm->ops.smmu_tbu0_ctrl(fsm->ctx, false, 2u, 3u, 0u) != 0 &&
+            first_err == XRING_VCODEC_PM_OK) {
+            first_err = XRING_VCODEC_PM_ERR_SMMU;
+            first_fail_stage = 63u;
+        }
+        fsm->tbu0_linked = false;
+    }
+    /* Stage 64: Disable media1_smmu */
+    if (fsm->smmu_configured) {
+        if (fsm->ops.smmu_hw_cfg &&
+            fsm->ops.smmu_hw_cfg(fsm->ctx, false) != 0 &&
+            first_err == XRING_VCODEC_PM_OK) {
+            first_err = XRING_VCODEC_PM_ERR_SMMU;
+            first_fail_stage = 64u;
+        }
+        fsm->smmu_configured = false;
+    }
+    /* Stage 65: Unlink media1_smmu_tcu */
+    if (fsm->tcu_linked) {
+        if (fsm->ops.smmu_tcu_ctrl &&
+            fsm->ops.smmu_tcu_ctrl(fsm->ctx, false) != 0 &&
+            first_err == XRING_VCODEC_PM_OK) {
+            first_err = XRING_VCODEC_PM_ERR_SMMU;
+            first_fail_stage = 65u;
+        }
+        fsm->tcu_linked = false;
+    }
+
+    /* Now gate non-ALWAYS_ON VDEC clocks + restore DVS bypass + TCU clocks we enabled */
     if (fsm->vdec_clks_enabled) {
         fsm->ops.media1_crg_wr32(fsm->ctx, XRING_VCODEC_M1_CRG_CLKGT2_W1C,
                                  XRING_VCODEC_M1_CLKGT2_VDEC_NON_AO_MASK);
@@ -1087,46 +1128,24 @@ static inline int xring_vcodec_vdec_pm_power_off(struct XringVcodecVdecPmFsm *fs
         }
         fsm->dvs_unbypassed = false;
     }
-
-    /* 5. Unlink media1_smmu_tbu0 -> disable media1_smmu -> unlink media1_smmu_tcu */
-    if (fsm->tbu0_linked) {
-        if (fsm->ops.smmu_tbu0_ctrl(fsm->ctx, false, 2u, 3u, 0u) != 0 &&
-            first_err == XRING_VCODEC_PM_OK) {
-            first_err = XRING_VCODEC_PM_ERR_SMMU;
-        }
-        fsm->tbu0_linked = false;
-    }
-    if (fsm->smmu_configured) {
-        if (fsm->ops.smmu_hw_cfg &&
-            fsm->ops.smmu_hw_cfg(fsm->ctx, false) != 0 &&
-            first_err == XRING_VCODEC_PM_OK) {
-            first_err = XRING_VCODEC_PM_ERR_SMMU;
-        }
-        fsm->smmu_configured = false;
-    }
-    if (fsm->tcu_linked) {
-        if (fsm->ops.smmu_tcu_ctrl &&
-            fsm->ops.smmu_tcu_ctrl(fsm->ctx, false) != 0 &&
-            first_err == XRING_VCODEC_PM_OK) {
-            first_err = XRING_VCODEC_PM_ERR_SMMU;
-        }
-        fsm->tcu_linked = false;
-    }
     if (fsm->tcu_clks_we_enabled_mask != 0u) {
         fsm->ops.media1_crg_wr32(fsm->ctx, XRING_VCODEC_M1_CRG_CLKGT0_W1C,
                                  fsm->tcu_clks_we_enabled_mask);
         fsm->tcu_clks_we_enabled_mask = 0u;
     }
 
-    /* 6. Power off vdec_subsys (0x11); NEVER vote media1_subsys (0x08) OFF! */
+    /* Stage 66: Power off vdec_subsys (0x11); NEVER vote media1_subsys (0x08) OFF! */
     if (fsm->vdec_subsys_on) {
         if (fsm->ops.xsp_regulator(fsm->ctx, XRING_VCODEC_FFA_XSP1_PART_ID,
                                    XRING_VCODEC_REG_VDEC_SUBSYS, false) != 0 &&
             first_err == XRING_VCODEC_PM_OK) {
             first_err = XRING_VCODEC_PM_ERR_XSP;
+            first_fail_stage = 66u;
         }
         fsm->vdec_subsys_on = false;
     }
+    fsm->fail_stage = first_fail_stage;
+    fsm->last_error = first_err;
     return first_err;
 }
 
@@ -1261,8 +1280,12 @@ static inline int xring_vcodec_vdec_pm_power_on(struct XringVcodecVdecPmFsm *fsm
     return XRING_VCODEC_PM_OK;
 
 rollback:
-    fsm->last_error = rc;
-    (void)xring_vcodec_vdec_pm_power_off(fsm);
+    {
+        uint32_t orig_fail_stage = fsm->fail_stage;
+        (void)xring_vcodec_vdec_pm_power_off(fsm);
+        fsm->fail_stage = orig_fail_stage;
+        fsm->last_error = rc;
+    }
     return rc;
 }
 
@@ -2079,6 +2102,27 @@ struct XringVcodecDiagSnap {
     uint32_t vcd_hw_id;
     uint32_t vcd_build_id;
     uint32_t vdec_dma_mode; /* 0=none, 1=stage1, 2=bypass */
+    /* Slice 2A-1 (vcodec.hw=6): VC9000D H.264 IDR decode + NV12 CRC-32 */
+    bool s2a1_ran;
+    bool s2a1_pass;
+    bool s2a1_crc_match;
+    uint32_t s2a1_dec_swreg1;
+    uint32_t s2a1_y_crc32;
+    uint32_t s2a1_uv_crc32;
+    uint32_t s2a1_nv12_crc32;
+    uint32_t s2a1_dt_us;
+    int32_t s2a1_err;
+    /* Slice 2B (vcodec.hw=7 HEVC Main 8b / vcodec.hw=8 HEVC Main10 10b) */
+    bool s2b_ran;
+    uint8_t s2b_mode; /* 7 or 8 */
+    bool s2b_pass;
+    bool s2b_crc_match;
+    uint32_t s2b_dec_swreg1;
+    uint32_t s2b_y_crc32;
+    uint32_t s2b_uv_crc32;
+    uint32_t s2b_full_crc32;
+    uint32_t s2b_dt_us;
+    int32_t s2b_err;
 };
 
 static inline void xring_vcodec_fmt_str(char *dst, size_t cap, size_t *pos, const char *s)
@@ -2176,6 +2220,24 @@ static inline size_t xring_vcodec_format_diag_line(const struct XringVcodecDiagS
         xring_vcodec_fmt_str(out, cap, &pos, " vdb=");       xring_vcodec_fmt_hex32(out, cap, &pos, s->vcd_build_id);
         xring_vcodec_fmt_str(out, cap, &pos, " vdma=");      xring_vcodec_fmt_u32(out, cap, &pos, s->vdec_dma_mode);
     }
+    if (s->s2a1_ran) {
+        xring_vcodec_fmt_str(out, cap, &pos, " s2a1=");      xring_vcodec_fmt_str(out, cap, &pos, s->s2a1_pass ? "PASS" : "FAIL");
+        xring_vcodec_fmt_str(out, cap, &pos, " sw1=");       xring_vcodec_fmt_hex32(out, cap, &pos, s->s2a1_dec_swreg1);
+        xring_vcodec_fmt_str(out, cap, &pos, " y_crc=");     xring_vcodec_fmt_hex32(out, cap, &pos, s->s2a1_y_crc32);
+        xring_vcodec_fmt_str(out, cap, &pos, " uv_crc=");    xring_vcodec_fmt_hex32(out, cap, &pos, s->s2a1_uv_crc32);
+        xring_vcodec_fmt_str(out, cap, &pos, " match=");     xring_vcodec_fmt_u32(out, cap, &pos, s->s2a1_crc_match ? 1u : 0u);
+        xring_vcodec_fmt_str(out, cap, &pos, " dt_us=");     xring_vcodec_fmt_u32(out, cap, &pos, s->s2a1_dt_us);
+        xring_vcodec_fmt_str(out, cap, &pos, " s2err=");     xring_vcodec_fmt_i32(out, cap, &pos, s->s2a1_err);
+    }
+    if (s->s2b_ran) {
+        xring_vcodec_fmt_str(out, cap, &pos, " s2b");        xring_vcodec_fmt_u32(out, cap, &pos, (uint32_t)s->s2b_mode);
+        xring_vcodec_fmt_str(out, cap, &pos, "=");           xring_vcodec_fmt_str(out, cap, &pos, s->s2b_pass ? "PASS" : "FAIL");
+        xring_vcodec_fmt_str(out, cap, &pos, " sw1=");       xring_vcodec_fmt_hex32(out, cap, &pos, s->s2b_dec_swreg1);
+        xring_vcodec_fmt_str(out, cap, &pos, " full=");      xring_vcodec_fmt_hex32(out, cap, &pos, s->s2b_full_crc32);
+        xring_vcodec_fmt_str(out, cap, &pos, " match=");     xring_vcodec_fmt_u32(out, cap, &pos, s->s2b_crc_match ? 1u : 0u);
+        xring_vcodec_fmt_str(out, cap, &pos, " dt_us=");     xring_vcodec_fmt_u32(out, cap, &pos, s->s2b_dt_us);
+        xring_vcodec_fmt_str(out, cap, &pos, " err=");       xring_vcodec_fmt_i32(out, cap, &pos, s->s2b_err);
+    }
     out[pos] = '\0';
     return pos;
 }
@@ -2224,6 +2286,267 @@ static inline bool xring_vcodec_vtpv_client_is_decode_only(const char *proc_name
            xring_vcodec_str_contains(proc_name, "WebKit.GPU") ||
            xring_vcodec_str_contains(proc_name, "WebContent") ||
            xring_vcodec_str_contains(proc_name, "MobileSafari");
+}
+
+/* ============================================================================
+ * 11. Android-Exact Two-Tier VC9000D/VCMD Fault Classification & Recovery (v2.4)
+ *
+ * Verified against stock Android xring_vdec.ko (abort_vcd @ 0xda8,
+ * watchdog_stop_vcd @ 0xe3c, watchdog_stop_vcmd @ 0x1a6cc, xring_vdec_reset @
+ * 0x1aa78, vcmd_reset_asic @ 0x4e98):
+ *   - Case A (Soft VC9000D decode error, e.g. sw1=0x00010100 DEC_ERROR_INT with
+ *     clean VCMD IRQ_END=1 and DEC_E=0): reset VCMD only (and clear any stray
+ *     VC9000D IRQ bits). NEVER call AXIFEFlush, NEVER pulse MEDIA1_CRG RST0,
+ *     NEVER unlink TBU0.
+ *   - Case B (Hard VCMD timeout / BUS_ERR / CMD_ERR / ABORT, or VC9000D DEC_E
+ *     stuck at 1, or VC9000D BUS/TIMEOUT error): stop VCMD, run abort_vcd() if
+ *     DEC_E is still set, then execute a full ordered vdec_pm_power_off ->
+ *     vdec_pm_power_on -> media1_smmu bypass -> TBU0 relink -> AXIFE enable ->
+ *     VCMD reset cycle (NEVER pulsing RST0 while TBU0 is linked, and NEVER
+ *     touching media1_subsys or DPU bits [22:6]).
+ * ============================================================================ */
+
+#define XRING_VCODEC_VCD_SW1_DEC_E           (1u << 0)
+#define XRING_VCODEC_VCD_SW1_DEC_ABORT_E     (1u << 5)
+#define XRING_VCODEC_VCD_SW1_DEC_IRQ         (1u << 8)
+#define XRING_VCODEC_VCD_SW1_DEC_ABORT_INT   (1u << 11)
+#define XRING_VCODEC_VCD_SW1_DEC_RDY_INT     (1u << 12)
+#define XRING_VCODEC_VCD_SW1_DEC_BUS_INT     (1u << 13)
+#define XRING_VCODEC_VCD_SW1_DEC_BUFFER_INT  (1u << 14)
+#define XRING_VCODEC_VCD_SW1_DEC_ASO_INT     (1u << 15)
+#define XRING_VCODEC_VCD_SW1_DEC_ERROR_INT   (1u << 16)
+#define XRING_VCODEC_VCD_SW1_DEC_SLICE_INT   (1u << 17)
+#define XRING_VCODEC_VCD_SW1_DEC_TIMEOUT_INT (1u << 18)
+#define XRING_VCODEC_VCD_SW1_DEC_EXT_TO_INT  (1u << 21)
+#define XRING_VCODEC_VCD_SW1_CLRINT_MASK     0x03FFFF00u
+#define XRING_VCODEC_VCD_SW1_ANY_ERR_MASK \
+    (XRING_VCODEC_VCD_SW1_DEC_ABORT_INT | XRING_VCODEC_VCD_SW1_DEC_BUS_INT | \
+     XRING_VCODEC_VCD_SW1_DEC_BUFFER_INT | XRING_VCODEC_VCD_SW1_DEC_ASO_INT | \
+     XRING_VCODEC_VCD_SW1_DEC_ERROR_INT | XRING_VCODEC_VCD_SW1_DEC_SLICE_INT | \
+     XRING_VCODEC_VCD_SW1_DEC_TIMEOUT_INT | XRING_VCODEC_VCD_SW1_DEC_EXT_TO_INT)
+#define XRING_VCODEC_VCD_SW1_HARD_ERR_MASK \
+    (XRING_VCODEC_VCD_SW1_DEC_BUS_INT | XRING_VCODEC_VCD_SW1_DEC_TIMEOUT_INT | \
+     XRING_VCODEC_VCD_SW1_DEC_EXT_TO_INT)
+#define XRING_VCODEC_VCMD_IRQ_ERR_MASK \
+    (XRING_VCODEC_VCMD_IRQ_BUS_ERR | XRING_VCODEC_VCMD_IRQ_CMD_ERR | \
+     XRING_VCODEC_VCMD_IRQ_TIMEOUT | XRING_VCODEC_VCMD_IRQ_ABORT)
+#define XRING_VCODEC_RREG_POISON_SENTINEL    0xDEADBEEFu
+
+enum XringVcodecVdecFaultAction {
+    XRING_VCODEC_FAULT_NONE             = 0,
+    XRING_VCODEC_FAULT_SOFT_VCMD_RESET  = 1,
+    XRING_VCODEC_FAULT_HARD_POWER_CYCLE = 2
+};
+
+struct XringVcodecVdecRecoverOps {
+    int      (*vcmd_abort)(void *ctx); /* optional watchdog_stop_vcmd: VCMD+0x40=0x8, poll WORK_STATE==0; returns 0 if idle */
+    void     (*vcmd_reset)(void *ctx); /* exact vcmd_reset_asic@0x4e98 (NO 0x70..0x74 VCARB clobber!) */
+    uint32_t (*vcd_rd32)(void *ctx, uint32_t reg_off);
+    void     (*vcd_wr32)(void *ctx, uint32_t reg_off, uint32_t val);
+    int      (*smmu_enable_bypass)(void *ctx);
+    void     (*udelay_fn)(void *ctx, uint32_t us);
+    uint32_t abort_poll_limit; /* default 2000 x 10 us = 20 ms */
+};
+
+struct XringVcodecVdecRecoverResult {
+    enum XringVcodecVdecFaultAction action;
+    int      status;
+    bool     vcmd_aborted;
+    bool     vcmd_abort_idle;
+    bool     vcd_aborted;
+    bool     vcd_abort_cleared;
+    bool     axife_flushed;
+    int      axife_flush_rc;
+    bool     power_cycled;
+    int      power_off_rc;
+    int      power_on_rc;
+    int      smmu_bypass_rc;
+    int      tbu0_relink_rc;
+    int      axife_enable_rc;
+    uint32_t vcmd_reset_count;
+};
+
+static inline enum XringVcodecVdecFaultAction xring_vcodec_vdec_classify_fault(
+    uint32_t vcmd_irq, uint32_t rreg_sw1, uint32_t live_sw1)
+{
+    if ((vcmd_irq & XRING_VCODEC_VCMD_IRQ_END) == 0u ||
+        (vcmd_irq & XRING_VCODEC_VCMD_IRQ_ERR_MASK) != 0u ||
+        (live_sw1 & XRING_VCODEC_VCD_SW1_DEC_E) != 0u ||
+        (rreg_sw1 & XRING_VCODEC_VCD_SW1_HARD_ERR_MASK) != 0u) {
+        return XRING_VCODEC_FAULT_HARD_POWER_CYCLE;
+    }
+    if ((rreg_sw1 & XRING_VCODEC_VCD_SW1_DEC_RDY_INT) != 0u &&
+        (rreg_sw1 & XRING_VCODEC_VCD_SW1_ANY_ERR_MASK) == 0u) {
+        return XRING_VCODEC_FAULT_NONE;
+    }
+    return XRING_VCODEC_FAULT_SOFT_VCMD_RESET;
+}
+
+static inline int xring_vcodec_vdec_recover_fault(
+    struct XringVcodecVdecPmFsm *fsm,
+    const struct XringVcodecVdecRecoverOps *rops,
+    void *rctx,
+    uint32_t vcmd_irq,
+    uint32_t rreg_sw1,
+    uint32_t live_sw1,
+    struct XringVcodecVdecRecoverResult *out)
+{
+    enum XringVcodecVdecFaultAction act;
+    uint32_t i, limit;
+    bool vcd_idle = true;
+    bool rreg_valid;
+    bool vcd_bus_err;
+
+    if (!fsm || !rops || !rops->vcmd_reset || !rops->vcd_rd32 || !rops->vcd_wr32 ||
+        !rops->smmu_enable_bypass || !out) {
+        return -1;
+    }
+    xring_msmmu_memzero(out, sizeof(*out));
+    act = xring_vcodec_vdec_classify_fault(vcmd_irq, rreg_sw1, live_sw1);
+    out->action = act;
+    rreg_valid = (rreg_sw1 != XRING_VCODEC_RREG_POISON_SENTINEL) &&
+                 ((vcmd_irq & XRING_VCODEC_VCMD_IRQ_END) != 0u);
+    vcd_bus_err = (rreg_valid && ((rreg_sw1 & XRING_VCODEC_VCD_SW1_DEC_BUS_INT) != 0u)) ||
+                  ((live_sw1 & XRING_VCODEC_VCD_SW1_DEC_BUS_INT) != 0u);
+
+    if (act == XRING_VCODEC_FAULT_NONE) {
+        rops->vcmd_reset(rctx);
+        out->vcmd_reset_count++;
+        out->status = 0;
+        return 0;
+    }
+
+    if (act == XRING_VCODEC_FAULT_SOFT_VCMD_RESET) {
+        /* Case 1 (hantrovcmd_isr@0xd8d8): VCMD completed cleanly (IRQ_END=1) and
+         * VC9000D is idle (DEC_E=0); clear any stray VCD IRQ and reset VCMD only.
+         * NEVER touch AXIFEFlush, MEDIA1_CRG RST0, TBU0, or power domains. */
+        if ((live_sw1 & XRING_VCODEC_VCD_SW1_CLRINT_MASK) != 0u) {
+            rops->vcd_wr32(rctx, XRING_VCODEC_VCD_REG_INTERRUPT,
+                           live_sw1 & XRING_VCODEC_VCD_SW1_CLRINT_MASK);
+        }
+        rops->vcmd_reset(rctx);
+        out->vcmd_reset_count++;
+        out->status = 0;
+        return 0;
+    }
+
+    /* Case 2 (True VCMD timeout / BUS_ERR / CMD_ERR / ABORT or stuck DEC_E):
+     *   Step 2.1: watchdog_stop_vcmd (VCMD+0x40=0x8, poll WORK_STATE==0)
+     *   Step 2.2: watchdog_stop_vcd  (MAIN+0x04 |= 0x20, poll DEC_E==0, write 0)
+     *   Step 2.3: AXIFEFlush         (AXIFE+0x8C=1, poll +0x00[31])
+     *   Step 2.4: If soft-idle & flush OK & no BUS_ERR -> vcmd_reset + AXIFEEnable;
+     *             else full xring_vdec_reset@0x1aa78 ordered power-domain cycle
+     *             (vdec_pm_power_off -> 100 us -> vdec_pm_power_on -> SMMU bypass ->
+     *             TBU0 relink -> AXIFEEnable -> vcmd_reset). NEVER writes RST0_W1C! */
+    if (rops->vcmd_abort) {
+        out->vcmd_aborted = true;
+        out->vcmd_abort_idle = (rops->vcmd_abort(rctx) == 0);
+    } else {
+        out->vcmd_abort_idle = true;
+    }
+
+    {
+        uint32_t cur_sw1 = rops->vcd_rd32(rctx, XRING_VCODEC_VCD_REG_INTERRUPT);
+        if ((cur_sw1 & XRING_VCODEC_VCD_SW1_DEC_BUS_INT) != 0u) {
+            vcd_bus_err = true;
+        }
+        if ((cur_sw1 & XRING_VCODEC_VCD_SW1_DEC_E) != 0u) {
+            out->vcd_aborted = true;
+            vcd_idle = false;
+            rops->vcd_wr32(rctx, XRING_VCODEC_VCD_REG_INTERRUPT,
+                           cur_sw1 | XRING_VCODEC_VCD_SW1_DEC_ABORT_E);
+            limit = rops->abort_poll_limit ? rops->abort_poll_limit : 2000u;
+            for (i = 0u; i < limit; ++i) {
+                uint32_t st = rops->vcd_rd32(rctx, XRING_VCODEC_VCD_REG_INTERRUPT);
+                if ((st & XRING_VCODEC_VCD_SW1_DEC_E) == 0u) {
+                    out->vcd_abort_cleared = true;
+                    vcd_idle = true;
+                    break;
+                }
+                if (rops->udelay_fn) {
+                    rops->udelay_fn(rctx, 10u);
+                }
+            }
+            if (vcd_idle) {
+                rops->vcd_wr32(rctx, XRING_VCODEC_VCD_REG_INTERRUPT, 0u);
+            }
+        } else if ((cur_sw1 & XRING_VCODEC_VCD_SW1_CLRINT_MASK) != 0u) {
+            rops->vcd_wr32(rctx, XRING_VCODEC_VCD_REG_INTERRUPT,
+                           cur_sw1 & XRING_VCODEC_VCD_SW1_CLRINT_MASK);
+        }
+    }
+
+    if (fsm->ops.axife_ctrl) {
+        out->axife_flushed = true;
+        out->axife_flush_rc = fsm->ops.axife_ctrl(fsm->ctx, false);
+        fsm->axife_enabled = false;
+    }
+
+    /* Case 2A: Clean soft-idle recovery when VCMD & VCD aborted cleanly, AXIFE flushed,
+     * and no VCMD/VCD BUS error occurred -> vcmd_reset + re-enable AXIFE without power cycle.
+     * Note: ignore un-written 0xDEADBEEF RREG poison sentinel on VCMD timeout before RREG! */
+    if (out->vcmd_abort_idle && vcd_idle && out->axife_flush_rc == 0 &&
+        (vcmd_irq & XRING_VCODEC_VCMD_IRQ_BUS_ERR) == 0u &&
+        !vcd_bus_err) {
+        rops->vcmd_reset(rctx);
+        out->vcmd_reset_count++;
+        if (fsm->ops.axife_ctrl) {
+            out->axife_enable_rc = fsm->ops.axife_ctrl(fsm->ctx, true);
+            if (out->axife_enable_rc == 0) {
+                fsm->axife_enabled = true;
+                out->status = 0;
+                return 0;
+            }
+        } else {
+            out->status = 0;
+            return 0;
+        }
+    }
+
+    /* Case 2B: Full xring_vdec_reset@0x1aa78 ordered power-domain cycle */
+    out->power_cycled = true;
+    out->power_off_rc = xring_vcodec_vdec_pm_power_off(fsm);
+    if (rops->udelay_fn) {
+        rops->udelay_fn(rctx, 100u); /* xr_ip_regulator_gpc.c:97 GPC off-to-on margin */
+    }
+    out->power_on_rc  = xring_vcodec_vdec_pm_power_on(fsm);
+    if (out->power_on_rc != XRING_VCODEC_PM_OK) {
+        out->status = out->power_on_rc;
+        return out->status;
+    }
+
+    /* Re-apply media1_smmu Global Bypass strictly with TBU0 unlinked, then relink TBU0 */
+    if (fsm->tbu0_linked) {
+        (void)fsm->ops.smmu_tbu0_ctrl(fsm->ctx, false, 2u, 3u, 0u);
+        fsm->tbu0_linked = false;
+    }
+    out->smmu_bypass_rc = rops->smmu_enable_bypass(rctx);
+    out->tbu0_relink_rc = (out->smmu_bypass_rc == XRING_MSMMU_OK)
+                              ? fsm->ops.smmu_tbu0_ctrl(fsm->ctx, true, 2u, 3u, 1u)
+                              : -1;
+    if (out->tbu0_relink_rc == 0) {
+        fsm->tbu0_linked = true;
+    }
+    if (out->smmu_bypass_rc != XRING_MSMMU_OK || out->tbu0_relink_rc != 0) {
+        (void)xring_vcodec_vdec_pm_power_off(fsm);
+        out->status = -5;
+        return out->status;
+    }
+
+    if (fsm->ops.axife_ctrl) {
+        out->axife_enable_rc = fsm->ops.axife_ctrl(fsm->ctx, true);
+        if (out->axife_enable_rc != 0) {
+            (void)xring_vcodec_vdec_pm_power_off(fsm);
+            out->status = -6;
+            return out->status;
+        }
+        fsm->axife_enabled = true;
+    }
+
+    rops->vcmd_reset(rctx);
+    out->vcmd_reset_count++;
+    out->status = 0;
+    return 0;
 }
 
 #ifdef __cplusplus

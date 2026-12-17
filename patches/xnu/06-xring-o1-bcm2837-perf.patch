@@ -1,0 +1,1814 @@
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -75,6 +75,7 @@
+ #include <sys/kdebug.h>
+ 
+ #include <pexpert/pexpert.h>
++#include "ViolinXnuPerfCore.h"
+ 
+ #include <console/serial_protos.h>
+ 
+@@ -183,6 +184,7 @@
+ SECURITY_READ_ONLY_LATE(ppnum_t)  pmap_first_pnum;
+ 
+ SECURITY_READ_ONLY_LATE(bool) serial_console_enabled = false;
++static uint32_t violin_idle_local_tlb = 1u;
+ 
+ #if HAS_ARM_FEAT_SME
+ static SECURITY_READ_ONLY_LATE(bool) enable_sme = true;
+@@ -641,6 +643,14 @@
+ 	kprintf("[XNU_VIOLIN] arm_init online: memSize=0x%llx physBase=0x%llx virtBase=0x%llx timebase=%u Hz\n",
+ 	    (unsigned long long)args->memSize, (unsigned long long)args->physBase,
+ 	    (unsigned long long)args->virtBase, (unsigned int)gPEClockFrequencyInfo.timebase_frequency_hz);
++	{
++		uint32_t raw_idle_tlb = 1u;
++		bool has_arg = PE_parse_boot_argn("violin_idle_tlb", &raw_idle_tlb, sizeof(raw_idle_tlb));
++		violin_idle_local_tlb = violin_perf_bootarg_enabled(has_arg, raw_idle_tlb, true);
++		kprintf("[VIOLIN_PERF_XNU] idle_tlb=%s (bootarg=%u)\n",
++		    violin_perf_use_local_idle_tlb(violin_idle_local_tlb) ? "core" : "mmu",
++		    (unsigned)violin_idle_local_tlb);
++	}
+ 
+ #if __arm64__
+ #if DEBUG
+@@ -867,7 +877,11 @@
+ #if __arm64__
+ 	wfe_timeout_init();
+ 	pmap_clear_user_ttb();
+-	flush_mmu_tlb();
++	if (violin_perf_use_local_idle_tlb(violin_idle_local_tlb)) {
++		flush_core_tlb();
++	} else {
++		flush_mmu_tlb();
++	}
+ #endif
+ 
+ #ifdef  APPLETYPHOON
+--- a/osfmk/arm/caches.c
++++ b/osfmk/arm/caches.c
+@@ -46,6 +46,8 @@
+ #include <vm/pmap.h>
+ 
+ #include <arm/misc_protos.h>
++#include <pexpert/pexpert.h>
++#include "ViolinXnuPerfCore.h"
+ 
+ /*
+  * dcache_incoherent_io_flush64() dcache_incoherent_io_store64() result info
+@@ -56,6 +58,22 @@
+ #ifndef __ARM_COHERENT_IO__
+ 
+ TUNABLE(bool, up_style_idle_exit, "up_style_idle_exit", false);
++
++static _Atomic uint32_t violin_io_flush_skip_state = 2u;
++static _Atomic uint32_t violin_io_flush_skip_logged = 0u;
++
++static inline uint32_t
++violin_io_flush_skip_enabled(void)
++{
++	uint32_t st = os_atomic_load(&violin_io_flush_skip_state, acquire);
++	if (__improbable(st > 1u)) {
++		uint32_t raw = 1u;
++		bool has_arg = PE_parse_boot_argn("violin_io_flush_skip", &raw, sizeof(raw));
++		st = violin_perf_bootarg_enabled(has_arg, raw, true);
++		os_atomic_store(&violin_io_flush_skip_state, st, release);
++	}
++	return st;
++}
+ 
+ void
+ flush_dcache(
+@@ -148,7 +166,44 @@
+ 	unsigned int remaining,
+ 	unsigned int *res)
+ {
++	pmap_paddr_t paddr = CAST_DOWN(pmap_paddr_t, pa);
+ 	cpu_data_t *cpu_data_ptr = getCpuDatap();
++
++	if (size == 0u) {
++		return;
++	}
++
++	if (violin_io_flush_skip_enabled() && isphysmem(paddr)) {
++		unsigned int wimg0 = pmap_cache_attributes((ppnum_t)(paddr >> PAGE_SHIFT));
++		if (violin_perf_wimg_is_noncacheable(wimg0, VM_WIMG_IO, VM_WIMG_WCOMB, VM_WIMG_RT)) {
++			uint32_t first_chunk = violin_perf_first_page_chunk((uint64_t)paddr, size, (uint32_t)PAGE_SIZE);
++			if (size <= first_chunk) {
++				__builtin_arm_dsb(DSB_SY);
++				return;
++			}
++			bool all_nc = true;
++			pmap_paddr_t scan = paddr + first_chunk;
++			unsigned int rem = size - first_chunk;
++			while (rem > 0u) {
++				if (!isphysmem(scan)) {
++					all_nc = false;
++					break;
++				}
++				unsigned int w = pmap_cache_attributes((ppnum_t)(scan >> PAGE_SHIFT));
++				if (!violin_perf_wimg_is_noncacheable(w, VM_WIMG_IO, VM_WIMG_WCOMB, VM_WIMG_RT)) {
++					all_nc = false;
++					break;
++				}
++				unsigned int step = (rem > (unsigned int)PAGE_SIZE) ? (unsigned int)PAGE_SIZE : rem;
++				scan += step;
++				rem -= step;
++			}
++			if (all_nc) {
++				__builtin_arm_dsb(DSB_SY);
++				return;
++			}
++		}
++	}
+ 
+ 	if ((cache_info()->c_bulksize_op != 0) && (remaining >= (cache_info()->c_bulksize_op))) {
+ 		FlushPoC_Dcache();
+@@ -158,7 +213,6 @@
+ 		*res = BWOpDone;
+ 	} else {
+ 		vm_offset_t     vaddr;
+-		pmap_paddr_t    paddr = CAST_DOWN(pmap_paddr_t, pa);
+ 		vm_size_t       count;
+ 		unsigned int    wimg_bits, index;
+ 
+@@ -276,6 +330,10 @@
+ 	cache_info_t   *cpuid_cache_info;
+ 	unsigned int cache_size = 0x0UL;
+ 	cpu_data_t      *cpu_data_ptr = getCpuDatap();
++	uint32_t io_skip = violin_io_flush_skip_enabled();
++	if (cpu_data_ptr->cpu_number != 0 && os_atomic_cmpxchg(&violin_io_flush_skip_logged, 0u, 1u, relaxed)) {
++		kprintf("[VIOLIN_PERF_XNU] io_flush_skip=%u (bootarg=%u)\n", (unsigned)io_skip, (unsigned)io_skip);
++	}
+ 
+ 	cpuid_cache_info = cache_info();
+ 
+--- a/osfmk/arm/commpage/commpage.c
++++ b/osfmk/arm/commpage/commpage.c
+@@ -63,6 +63,8 @@
+ 
+ #include <sys/kdebug.h>
+ #include <sys/random.h>
++#include <pexpert/pexpert.h>
++#include "ViolinXnuPerfCore.h"
+ 
+ #if CONFIG_ATM
+ #include <atm/atm_internal.h>
+@@ -94,6 +96,13 @@
+ #undef ARM_FEATURE_FLAG
+ 
+ extern int      gUCNormalMem;
++
++/*
++ * violin (XRING O1 / BCM2837): EL0 default PSTATE.SSBS=1 bit mask.
++ * Kernel keeps SSBS=0 (SCTLR_DSSBS_DEFAULT == 0). Boot-arg violin_ssbs=0 disables.
++ * Consumed by osfmk/arm64/status.c (machine_thread_state_initialize, thread_set_wq_state64).
++ */
++uint32_t violin_user_ssbs64 = 0u;
+ 
+ void
+ commpage_populate(void)
+@@ -454,6 +463,38 @@
+ 	gARM_FEAT_AES = 1;
+ 	gARM_FEAT_SHA256 = 1;
+ 	bits |= kHasARMv8Crypto;
++#else /* !__ARM_V8_CRYPTO_EXTENSIONS__ */
++	/*
++	 * violin: probe EL0-visible crypto fields from ID_AA64ISAR0_EL1 without
++	 * defining __ARM_V8_CRYPTO_EXTENSIONS__ globally (preserving kernel corecrypto).
++	 */
++	{
++		uint32_t raw_crypto = 1u;
++		bool has_arg = PE_parse_boot_argn("violin_crypto", &raw_crypto, sizeof(raw_crypto));
++		uint32_t crypto_en = violin_perf_bootarg_enabled(has_arg, raw_crypto, true);
++		violin_perf_isar0_crypto_t crypto = violin_perf_decode_isar0_crypto(isar0, crypto_en);
++		if (crypto.has_aes) {
++			gARM_FEAT_AES = 1;
++		}
++		if (crypto.has_pmull) {
++			gARM_FEAT_PMULL = 1;
++		}
++		if (crypto.has_sha1) {
++			gARM_FEAT_SHA1 = 1;
++		}
++		if (crypto.has_sha256) {
++			gARM_FEAT_SHA256 = 1;
++		}
++		if (crypto.has_armv8_crypto) {
++			bits |= kHasARMv8Crypto;
++		}
++		kprintf("[VIOLIN_PERF_XNU] crypto=%u (bootarg=%u isar0=0x%llx aes=%u pmull=%u sha1=%u sha256=%u cap=%u)\n",
++		    (unsigned)crypto.has_armv8_crypto, (unsigned)crypto_en,
++		    (unsigned long long)isar0,
++		    (unsigned)crypto.has_aes, (unsigned)crypto.has_pmull,
++		    (unsigned)crypto.has_sha1, (unsigned)crypto.has_sha256,
++		    (unsigned)crypto.has_armv8_crypto);
++	}
+ #endif /* __ARM_V8_CRYPTO_EXTENSIONS__ */
+ 
+ 	*commpage_bits |= bits;
+@@ -642,8 +683,17 @@
+ {
+ 	uint64_t pfr1 = __builtin_arm_rsr64("ID_AA64PFR1_EL1");
+ 
+-	if ((pfr1 & ID_AA64PFR1_EL1_SSBS_MASK) >= ID_AA64PFR1_EL1_SSBS_EN) {
+-		gARM_FEAT_SSBS = 1;
++	{
++		uint32_t raw_ssbs = 1u;
++		bool has_arg = PE_parse_boot_argn("violin_ssbs", &raw_ssbs, sizeof(raw_ssbs));
++		uint32_t ssbs_en = violin_perf_bootarg_enabled(has_arg, raw_ssbs, true);
++		if ((pfr1 & ID_AA64PFR1_EL1_SSBS_MASK) >= ID_AA64PFR1_EL1_SSBS_EN) {
++			gARM_FEAT_SSBS = 1;
++		}
++		violin_user_ssbs64 = violin_perf_calc_user_ssbs64(pfr1, ssbs_en);
++		kprintf("[VIOLIN_PERF_XNU] ssbs=%u (bootarg=%u pfr1_ssbs=%u mask=0x%x)\n",
++		    violin_user_ssbs64 ? 1u : 0u, (unsigned)ssbs_en,
++		    (unsigned)violin_perf_pfr1_ssbs_level(pfr1), (unsigned)violin_user_ssbs64);
+ 	}
+ 
+ 	if ((pfr1 & ID_AA64PFR1_EL1_BT_MASK) >= ID_AA64PFR1_EL1_BT_EN) {
+--- a/osfmk/arm/cpuid.c
++++ b/osfmk/arm/cpuid.c
+@@ -38,6 +38,7 @@
+ #include <vm/vm_page.h>
+ 
+ #include <libkern/section_keywords.h>
++#include "ViolinXnuPerfCore.h"
+ 
+ /* Temporary types to aid decoding,
+  * Everything in Little Endian */
+@@ -411,11 +412,26 @@
+ }
+ 
+ 
++static inline violin_perf_ccsidr_t
++violin_read_decode_ccsidr(uint32_t ccidx_enabled, uint64_t *out_mmfr2)
++{
++	uint64_t mmfr2 = 0ULL, ccsidr = 0ULL;
++	__asm__ volatile ("mrs %0, ID_AA64MMFR2_EL1" : "=r" (mmfr2));
++	__asm__ volatile ("mrs %0, CCSIDR_EL1" : "=r" (ccsidr));
++	if (out_mmfr2 != NULL) {
++		*out_mmfr2 = mmfr2;
++	}
++	return violin_perf_decode_ccsidr(mmfr2, ccsidr, ccidx_enabled);
++}
++
+ void
+ do_cacheid(void)
+ {
+ 	arm_cache_clidr_info_t arm_cache_clidr_info;
+-	arm_cache_ccsidr_info_t arm_cache_ccsidr_info;
++	uint32_t raw_ccidx = 1u;
++	bool has_ccidx_arg = PE_parse_boot_argn("violin_ccidx", &raw_ccidx, sizeof(raw_ccidx));
++	uint32_t ccidx_en = violin_perf_bootarg_enabled(has_ccidx_arg, raw_ccidx, true);
++	uint64_t mmfr2_val = 0ULL;
+ 
+ 	/*
+ 	 * We only need to parse cache geometry parameters once per cluster type.
+@@ -444,11 +460,11 @@
+ 	/* Select L1 data/unified cache */
+ 
+ 	machine_write_csselr(CSSELR_L1, CSSELR_DATA_UNIFIED);
+-	arm_cache_ccsidr_info.value = machine_read_ccsidr();
++	violin_perf_ccsidr_t l1d_geo = violin_read_decode_ccsidr(ccidx_en, &mmfr2_val);
+ 
+ 	cpuid_cache_info_p->c_unified = (arm_cache_clidr_info.bits.Ctype1 == 0x4) ? 1 : 0;
+ 
+-	switch (arm_cache_ccsidr_info.bits.c_type) {
++	switch (l1d_geo.c_type) {
+ 	case 0x1:
+ 		cpuid_cache_info_p->c_type = CACHE_WRITE_ALLOCATION;
+ 		break;
+@@ -465,14 +481,14 @@
+ 		cpuid_cache_info_p->c_type = CACHE_UNKNOWN;
+ 	}
+ 
+-	cpuid_cache_info_p->c_linesz = 4 * (1 << (arm_cache_ccsidr_info.bits.LineSize + 2));
+-	cpuid_cache_info_p->c_assoc = (arm_cache_ccsidr_info.bits.Assoc + 1);
++	cpuid_cache_info_p->c_linesz = l1d_geo.line_size;
++	cpuid_cache_info_p->c_assoc = l1d_geo.assoc;
+ 
+ 	/* I cache size */
+-	cpuid_cache_info_p->c_isize = (arm_cache_ccsidr_info.bits.NumSets + 1) * cpuid_cache_info_p->c_linesz * cpuid_cache_info_p->c_assoc;
++	cpuid_cache_info_p->c_isize = violin_perf_cache_bytes_u32(l1d_geo.num_sets, l1d_geo.line_size, l1d_geo.assoc);
+ 
+ 	/* D cache size */
+-	cpuid_cache_info_p->c_dsize = (arm_cache_ccsidr_info.bits.NumSets + 1) * cpuid_cache_info_p->c_linesz * cpuid_cache_info_p->c_assoc;
++	cpuid_cache_info_p->c_dsize = cpuid_cache_info_p->c_isize;
+ 
+ 
+ 	if ((arm_cache_clidr_info.bits.Ctype3 == 0x4) ||
+@@ -485,11 +501,11 @@
+ 			/* Select L2 data cache */
+ 			machine_write_csselr(CSSELR_L2, CSSELR_DATA_UNIFIED);
+ 		}
+-		arm_cache_ccsidr_info.value = machine_read_ccsidr();
+-
+-		cpuid_cache_info_p->c_linesz = 4 * (1 << (arm_cache_ccsidr_info.bits.LineSize + 2));
+-		cpuid_cache_info_p->c_assoc = (arm_cache_ccsidr_info.bits.Assoc + 1);
+-		cpuid_cache_info_p->c_l2size = (arm_cache_ccsidr_info.bits.NumSets + 1) * cpuid_cache_info_p->c_linesz * cpuid_cache_info_p->c_assoc;
++		violin_perf_ccsidr_t l2_geo = violin_read_decode_ccsidr(ccidx_en, NULL);
++
++		cpuid_cache_info_p->c_linesz = l2_geo.line_size;
++		cpuid_cache_info_p->c_assoc = l2_geo.assoc;
++		cpuid_cache_info_p->c_l2size = violin_perf_cache_bytes_u32(l2_geo.num_sets, l2_geo.line_size, l2_geo.assoc);
+ 		cpuid_cache_info_p->c_inner_cache_size = cpuid_cache_info_p->c_dsize;
+ 		cpuid_cache_info_p->c_bulksize_op = cpuid_cache_info_p->c_l2size;
+ 
+@@ -507,7 +523,7 @@
+ 		 * TODO: Are there any special considerations for our unusual
+ 		 * cache geometries (3MB)?
+ 		 */
+-		vm_cache_geometry_colors = ((arm_cache_ccsidr_info.bits.NumSets + 1) * cpuid_cache_info_p->c_linesz) / PAGE_SIZE;
++		vm_cache_geometry_colors = violin_perf_cache_colors(l2_geo.num_sets, l2_geo.line_size, (uint32_t)PAGE_SIZE);
+ 		kprintf(" vm_cache_geometry_colors: %d\n", vm_cache_geometry_colors);
+ 	} else {
+ 		cpuid_cache_info_p->c_l2size = 0;
+@@ -518,11 +534,9 @@
+ 
+ 	if (cpuid_cache_info_p->c_unified == 0) {
+ 		machine_write_csselr(CSSELR_L1, CSSELR_INSTR);
+-		arm_cache_ccsidr_info.value = machine_read_ccsidr();
+-		uint32_t c_linesz = 4 * (1 << (arm_cache_ccsidr_info.bits.LineSize + 2));
+-		uint32_t c_assoc = (arm_cache_ccsidr_info.bits.Assoc + 1);
++		violin_perf_ccsidr_t l1i_geo = violin_read_decode_ccsidr(ccidx_en, NULL);
+ 		/* I cache size */
+-		cpuid_cache_info_p->c_isize = (arm_cache_ccsidr_info.bits.NumSets + 1) * c_linesz * c_assoc;
++		cpuid_cache_info_p->c_isize = violin_perf_cache_bytes_u32(l1i_geo.num_sets, l1i_geo.line_size, l1i_geo.assoc);
+ 	}
+ 
+ 	if (cpuid_cache_info_p == cpuid_cache_info_boot_cpu) {
+@@ -532,6 +546,12 @@
+ 		thread_wakeup((event_t)&cpuid_cache_info_p->c_valid);
+ 	}
+ 
++	kprintf("[VIOLIN_PERF_XNU] ccidx=%u (bootarg=%u hw_ccidx=%u cluster=%u l1i=%u l1d=%u l2=%u line=%u assoc=%u colors=%u)\n",
++	    (unsigned)l1d_geo.used_ccidx, (unsigned)ccidx_en,
++	    violin_perf_mmfr2_has_ccidx(mmfr2_val) ? 1u : 0u, (unsigned)cluster_type,
++	    (unsigned)cpuid_cache_info_p->c_isize, (unsigned)cpuid_cache_info_p->c_dsize,
++	    (unsigned)cpuid_cache_info_p->c_l2size, (unsigned)cpuid_cache_info_p->c_linesz,
++	    (unsigned)cpuid_cache_info_p->c_assoc, (unsigned)vm_cache_geometry_colors);
+ 	kprintf("%s() - %u bytes %s cache (I:%u D:%u (%s)), %u-way assoc, %u bytes/line\n",
+ 	    __FUNCTION__,
+ 	    cpuid_cache_info_p->c_dsize + cpuid_cache_info_p->c_isize,
+--- a/osfmk/arm/rtclock.c
++++ b/osfmk/arm/rtclock.c
+@@ -63,8 +63,13 @@
+ #include <libkern/OSAtomic.h>
+ 
+ #include <sys/kdebug.h>
++#include <pexpert/pexpert.h>
++#include "ViolinXnuPerfCore.h"
+ 
+ #define MAX_TIMEBASE_TRIES 10
++
++static uint32_t violin_idle_pop_fast = 1u;
++static _Atomic uint32_t violin_idle_pop_logged = 0u;
+ 
+ int rtclock_init(void);
+ 
+@@ -84,6 +89,11 @@
+ void
+ rtclock_early_init(void)
+ {
++	{
++		uint32_t raw_idle_pop = 1u;
++		bool has_arg = PE_parse_boot_argn("violin_idle_pop", &raw_idle_pop, sizeof(raw_idle_pop));
++		violin_idle_pop_fast = violin_perf_bootarg_enabled(has_arg, raw_idle_pop, true);
++	}
+ 	PE_register_timebase_callback(timebase_callback);
+ #if DEVELOPMENT || DEBUG
+ 	uint32_t tmp_mv = 1;
+@@ -157,6 +167,10 @@
+ 	abstime = mach_absolute_time();
+ 	cdp->rtcPop = EndOfAllTime;                                     /* Init Pop time */
+ 	timer_resync_deadlines();                                       /* Start the timers going */
++	if (os_atomic_cmpxchg(&violin_idle_pop_logged, 0u, 1u, relaxed)) {
++		kprintf("[VIOLIN_PERF_XNU] idle_pop=%u (bootarg=%u)\n",
++		    (unsigned)violin_idle_pop_fast, (unsigned)violin_idle_pop_fast);
++	}
+ 
+ 	return 1;
+ }
+@@ -424,6 +438,10 @@
+ 		return FALSE;
+ 	}
+ 
++	if (violin_perf_should_skip_set_idle_pop(violin_idle_pop_fast, cdp->cpu_idle_latency)) {
++		return TRUE;
++	}
++
+ 	time = cdp->rtcPop - cdp->cpu_idle_latency;
+ 
+ 	delay_time = deadline_to_decrementer(time, current_time);
+@@ -443,6 +461,9 @@
+ 	cpu_data_t * cdp;
+ 
+ 	cdp = getCpuDatap();
++	if (violin_perf_should_skip_clear_idle_pop(violin_idle_pop_fast, wfi != FALSE, cdp->cpu_idle_pop)) {
++		return;
++	}
+ 	cdp->cpu_idle_pop = 0x0ULL;
+ 
+ 	/*
+--- a/osfmk/arm64/status.c
++++ b/osfmk/arm64/status.c
+@@ -36,6 +36,7 @@
+ #include <arm/misc_protos.h>
+ #include <arm64/machine_machdep.h>
+ #include <arm64/proc_reg.h>
++#include "ViolinXnuPerfCore.h"
+ #include <sys/random.h>
+ #if __has_feature(ptrauth_calls)
+ #include <ptrauth.h>
+@@ -2063,6 +2064,8 @@
+ 	set_user_saved_state_pc(get_user_regs(thread), (register_t)pc);
+ }
+ 
++extern uint32_t violin_user_ssbs64; /* osfmk/arm/commpage/commpage.c */
++
+ /*
+  * Routine: machine_thread_state_initialize
+  *
+@@ -2087,7 +2090,7 @@
+ 		} else {
+ 			context->ns.ns_32.fpcr = FPCR_DEFAULT_32;
+ 		}
+-		context->ss.ss_64.cpsr = PSR64_USER64_DEFAULT;
++		context->ss.ss_64.cpsr = violin_perf_user64_cpsr(PSR64_USER64_DEFAULT, violin_user_ssbs64);
+ 	}
+ 
+ 	thread->machine.DebugData = NULL;
+@@ -2736,7 +2739,7 @@
+ 	 * like sp.
+ 	 */
+ 	thread_state64_to_saved_state(state, saved_state);
+-	set_user_saved_state_cpsr(saved_state, PSR64_USER64_DEFAULT);
++	set_user_saved_state_cpsr(saved_state, violin_perf_user64_cpsr(PSR64_USER64_DEFAULT, violin_user_ssbs64));
+ 
+ 	if (curth != thread) {
+ 		thread_unlock(thread);
+--- a/osfmk/kern/thread_group.c
++++ b/osfmk/kern/thread_group.c
+@@ -40,6 +40,8 @@
+ #include <kern/thread_group.h>
+ #include <kern/sched_clutch.h>
+ #include <kern/sched_rt.h>
++#include <pexpert/pexpert.h>
++#include "ViolinXnuPerfCore.h"
+ 
+ #if CONFIG_THREAD_GROUPS
+ 
+@@ -86,6 +88,7 @@
+ static struct thread_group *tg_cellular;
+ static struct thread_group *tg_perf_controller;
+ int tg_set_by_bankvoucher;
++static uint32_t violin_ui_tg_enabled = 1u;
+ 
+ static bool thread_group_retain_try(struct thread_group *tg);
+ 
+@@ -117,6 +120,13 @@
+ 		if (!PE_get_default("kern.thread_group_set_by_bankvoucher", &tg_set_by_bankvoucher, sizeof(tg_set_by_bankvoucher))) {
+ 			tg_set_by_bankvoucher = 1;
+ 		}
++	}
++
++	{
++		uint32_t raw_ui_tg = 1u;
++		bool has_arg = PE_parse_boot_argn("violin_ui_tg", &raw_ui_tg, sizeof(raw_ui_tg));
++		violin_ui_tg_enabled = violin_perf_bootarg_enabled(has_arg, raw_ui_tg, true);
++		kprintf("[VIOLIN_PERF_XNU] ui_tg=%u (thread_group)\n", (unsigned)violin_ui_tg_enabled);
+ 	}
+ 
+ 	tg_size = sizeof(struct thread_group) + tg_machine_data_size;
+@@ -311,6 +321,30 @@
+ /*
+  * Set thread group name
+  */
++static void
++violin_thread_group_mark_ui_critical(struct thread_group *tg)
++{
++	if (tg == NULL || tg == tg_system) {
++		return;
++	}
++	thread_group_flags_update_lock();
++	uint32_t add = violin_perf_tg_ui_critical_add_flags(
++	    tg->tg_flags,
++	    THREAD_GROUP_EXCLUSIVE_FLAGS_MASK,
++	    THREAD_GROUP_FLAGS_DEFAULT,
++	    THREAD_GROUP_FLAGS_CRITICAL,
++	    THREAD_GROUP_FLAGS_STRICT_TIMERS);
++	if ((tg->tg_flags & add) != add) {
++		__kdebug_only uint64_t old_flags = tg->tg_flags;
++		tg->tg_flags |= add;
++		assert(thread_group_valid_flags(tg->tg_flags));
++		machine_thread_group_flags_update(tg, tg->tg_flags);
++		KDBG(MACHDBG_CODE(DBG_MACH_THREAD_GROUP, MACH_THREAD_GROUP_FLAGS),
++		    tg->tg_id, tg->tg_flags, old_flags);
++	}
++	thread_group_flags_update_unlock();
++}
++
+ void
+ thread_group_set_name(__unused struct thread_group *tg, __unused const char *name)
+ {
+@@ -337,6 +371,9 @@
+ 		    *(uint32_t*)(void*)&tg->tg_name[sizeof(uint32_t) * 2]
+ 		    );
+ #endif /* defined(__LP64__) */
++		if (violin_ui_tg_enabled && violin_perf_is_ui_critical_tg_name(name)) {
++			violin_thread_group_mark_ui_critical(tg);
++		}
+ 	}
+ 	thread_group_release(tg);
+ }
+--- a/osfmk/kern/work_interval.c
++++ b/osfmk/kern/work_interval.c
+@@ -46,6 +46,25 @@
+ #include <mach/kern_return.h>
+ #include <mach/notify.h>
+ #include <os/refcnt.h>
++#include <pexpert/pexpert.h>
++#include "ViolinXnuPerfCore.h"
++
++static _Atomic uint32_t violin_wi_ui_tg_state = 2u;
++
++static inline uint32_t
++violin_wi_ui_tg_enabled(void)
++{
++	uint32_t st = os_atomic_load(&violin_wi_ui_tg_state, acquire);
++	if (__improbable(st > 1u)) {
++		uint32_t raw = 1u;
++		bool has_arg = PE_parse_boot_argn("violin_ui_tg", &raw, sizeof(raw));
++		st = violin_perf_bootarg_enabled(has_arg, raw, true);
++		if (os_atomic_cmpxchg(&violin_wi_ui_tg_state, 2u, st, acq_rel)) {
++			kprintf("[VIOLIN_PERF_XNU] ui_tg=%u (work_interval)\n", (unsigned)st);
++		}
++	}
++	return st;
++}
+ 
+ /*
+  * With the introduction of auto-join work intervals, it is possible
+@@ -1199,7 +1218,22 @@
+ 		snprintf(name, sizeof(name), "WI%lld (pid %d)", work_interval_id,
+ 		    work_interval->wi_creator_pid);
+ 
+-		tg = thread_group_create_and_retain(THREAD_GROUP_FLAGS_DEFAULT);
++		uint32_t default_tg_flags = THREAD_GROUP_FLAGS_DEFAULT;
++		if (violin_wi_ui_tg_enabled()) {
++			const uint32_t wi_type = create_flags & WORK_INTERVAL_TYPE_MASK;
++			struct thread_group *home_group = thread_group_get_home_group(thread);
++			default_tg_flags = violin_perf_wi_tg_flags(
++			    wi_type,
++			    WORK_INTERVAL_TYPE_CA_RENDER_SERVER,
++			    WORK_INTERVAL_TYPE_FRAME_COMPOSITOR,
++			    home_group != NULL,
++			    home_group != NULL ? thread_group_get_flags(home_group) : 0u,
++			    THREAD_GROUP_FLAGS_DEFAULT,
++			    THREAD_GROUP_FLAGS_CRITICAL,
++			    THREAD_GROUP_FLAGS_STRICT_TIMERS);
++		}
++
++		tg = thread_group_create_and_retain(default_tg_flags);
+ 
+ 		thread_group_set_name(tg, name);
+ 
+@@ -1422,7 +1456,21 @@
+ 		 */
+ #if CONFIG_THREAD_GROUPS
+ 		if (!wc_avail) {
+-			tg_flags = THREAD_GROUP_FLAGS_DEFAULT;
++			if (violin_wi_ui_tg_enabled()) {
++				const uint32_t wi_type = work_interval->wi_create_flags & WORK_INTERVAL_TYPE_MASK;
++				struct thread_group *home_group = thread_group_get_home_group(current_thread());
++				tg_flags = violin_perf_wi_tg_flags(
++				    wi_type,
++				    WORK_INTERVAL_TYPE_CA_RENDER_SERVER,
++				    WORK_INTERVAL_TYPE_FRAME_COMPOSITOR,
++				    home_group != NULL,
++				    home_group != NULL ? thread_group_get_flags(home_group) : 0u,
++				    THREAD_GROUP_FLAGS_DEFAULT,
++				    THREAD_GROUP_FLAGS_CRITICAL,
++				    THREAD_GROUP_FLAGS_STRICT_TIMERS);
++			} else {
++				tg_flags = THREAD_GROUP_FLAGS_DEFAULT;
++			}
+ 		} else {
+ 			struct thread_group *home_group =
+ 			    thread_group_get_home_group(current_thread());
+--- /dev/null
++++ b/osfmk/arm/ViolinXnuPerfCore.h
+@@ -0,0 +1,301 @@
++/*
++ * SPDX-License-Identifier: BSD-2-Clause-Patent
++ *
++ * ViolinXnuPerfCore.h -- Freestanding C11 pure policy & bit-decoding helpers
++ * for isolated XNU RELEASE_ARM64_BCM2837 performance overrides on Xiaomi Pad
++ * 7S Pro (violin / O81A / XRING O1 10-core arm64e, iPadOS 27.0.1 24A446).
++ *
++ * Shared verbatim between dual-compiler Host TDD (GCC ASan+UBSan, Clang
++ * UBSan-trap, freestanding aarch64 -mgeneral-regs-only -fstack-usage) and
++ * the 8 isolated Plan E XNU osfmk/RELEASE object overrides:
++ *   commpage.o, status.o, cpuid.o, arm_init.o, rtclock.o, caches.o,
++ *   thread_group.o, work_interval.o.
++ *
++ * Zero libc dependencies; zero floating-point/SIMD operations.
++ */
++#ifndef VIOLIN_XNU_PERF_CORE_H
++#define VIOLIN_XNU_PERF_CORE_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* =========================================================================
++ * Architectural register bitfields (ARMv8 / ARMv9.2)
++ * ========================================================================= */
++#define VIOLIN_PERF_PFR1_SSBS_SHIFT        4u
++#define VIOLIN_PERF_PFR1_SSBS_FIELD_MASK   0xFULL
++#define VIOLIN_PERF_PSR64_SSBS_64          (1u << 12u)
++
++#define VIOLIN_PERF_ISAR0_AES_SHIFT        4u
++#define VIOLIN_PERF_ISAR0_SHA1_SHIFT       8u
++#define VIOLIN_PERF_ISAR0_SHA2_SHIFT       12u
++#define VIOLIN_PERF_ISAR0_FIELD_MASK       0xFULL
++
++#define VIOLIN_PERF_MMFR2_CCIDX_SHIFT      20u
++#define VIOLIN_PERF_MMFR2_CCIDX_FIELD_MASK 0xFULL
++#define VIOLIN_PERF_CCSIDR_CTYPE_WB        0x4u
++
++#define VIOLIN_PERF_TG_NAME_MAX            32u
++
++/* =========================================================================
++ * Boot-arg boolean sanitization
++ * ========================================================================= */
++static inline uint32_t
++violin_perf_bootarg_enabled(bool arg_present, uint32_t raw_value, bool default_enabled)
++{
++	if (!arg_present) {
++		return default_enabled ? 1u : 0u;
++	}
++	return (raw_value != 0u) ? 1u : 0u;
++}
++
++/* =========================================================================
++ * 1. User EL0 PSTATE.SSBS=1 default (0032-x1e-user-ssbs-default)
++ * ========================================================================= */
++static inline uint32_t
++violin_perf_pfr1_ssbs_level(uint64_t id_aa64pfr1_el1)
++{
++	return (uint32_t)((id_aa64pfr1_el1 >> VIOLIN_PERF_PFR1_SSBS_SHIFT) &
++	                  VIOLIN_PERF_PFR1_SSBS_FIELD_MASK);
++}
++
++static inline uint32_t
++violin_perf_calc_user_ssbs64(uint64_t id_aa64pfr1_el1, uint32_t enabled)
++{
++	if (enabled == 0u) {
++		return 0u;
++	}
++	if (violin_perf_pfr1_ssbs_level(id_aa64pfr1_el1) >= 1u) {
++		return VIOLIN_PERF_PSR64_SSBS_64;
++	}
++	return 0u;
++}
++
++static inline uint32_t
++violin_perf_user64_cpsr(uint32_t base_user64_cpsr, uint32_t ssbs_mask)
++{
++	return base_user64_cpsr | (ssbs_mask & VIOLIN_PERF_PSR64_SSBS_64);
++}
++
++/* =========================================================================
++ * 2. ID_AA64ISAR0_EL1 user crypto feature reporting (0033)
++ * ========================================================================= */
++typedef struct {
++	uint8_t has_aes;
++	uint8_t has_pmull;
++	uint8_t has_sha1;
++	uint8_t has_sha256;
++	uint8_t has_armv8_crypto;
++} violin_perf_isar0_crypto_t;
++
++static inline violin_perf_isar0_crypto_t
++violin_perf_decode_isar0_crypto(uint64_t id_aa64isar0_el1, uint32_t enabled)
++{
++	violin_perf_isar0_crypto_t out = { 0u, 0u, 0u, 0u, 0u };
++	if (enabled == 0u) {
++		return out;
++	}
++
++	uint64_t aes_field  = (id_aa64isar0_el1 >> VIOLIN_PERF_ISAR0_AES_SHIFT) &
++	                      VIOLIN_PERF_ISAR0_FIELD_MASK;
++	uint64_t sha1_field = (id_aa64isar0_el1 >> VIOLIN_PERF_ISAR0_SHA1_SHIFT) &
++	                      VIOLIN_PERF_ISAR0_FIELD_MASK;
++	uint64_t sha2_field = (id_aa64isar0_el1 >> VIOLIN_PERF_ISAR0_SHA2_SHIFT) &
++	                      VIOLIN_PERF_ISAR0_FIELD_MASK;
++
++	out.has_aes    = (aes_field >= 1ULL) ? 1u : 0u;
++	out.has_pmull  = (aes_field >= 2ULL) ? 1u : 0u;
++	out.has_sha1   = (sha1_field >= 1ULL) ? 1u : 0u;
++	out.has_sha256 = (sha2_field >= 1ULL) ? 1u : 0u;
++	out.has_armv8_crypto = (out.has_aes && out.has_pmull &&
++	                        out.has_sha1 && out.has_sha256) ? 1u : 0u;
++	return out;
++}
++
++/* =========================================================================
++ * 3. FEAT_CCIDX 64-bit CCSIDR_EL1 cache geometry decoding (0031)
++ * ========================================================================= */
++typedef struct {
++	uint32_t line_size;
++	uint32_t assoc;
++	uint32_t num_sets;
++	uint32_t c_type;
++	uint8_t  used_ccidx;
++} violin_perf_ccsidr_t;
++
++static inline bool
++violin_perf_mmfr2_has_ccidx(uint64_t id_aa64mmfr2_el1)
++{
++	uint64_t ccidx = (id_aa64mmfr2_el1 >> VIOLIN_PERF_MMFR2_CCIDX_SHIFT) &
++	                 VIOLIN_PERF_MMFR2_CCIDX_FIELD_MASK;
++	return (ccidx == 1ULL);
++}
++
++static inline violin_perf_ccsidr_t
++violin_perf_decode_ccsidr(uint64_t id_aa64mmfr2_el1, uint64_t ccsidr_el1, uint32_t ccidx_enabled)
++{
++	violin_perf_ccsidr_t geo;
++	uint32_t ls_bits = (uint32_t)(ccsidr_el1 & 0x7ULL);
++	geo.line_size = 4u * (1u << (ls_bits + 2u));
++
++	if (ccidx_enabled != 0u && violin_perf_mmfr2_has_ccidx(id_aa64mmfr2_el1)) {
++		geo.assoc      = (uint32_t)((ccsidr_el1 >> 3u) & 0x1FFFFFULL) + 1u;
++		geo.num_sets   = (uint32_t)((ccsidr_el1 >> 32u) & 0xFFFFFFULL) + 1u;
++		geo.c_type     = VIOLIN_PERF_CCSIDR_CTYPE_WB;
++		geo.used_ccidx = 1u;
++	} else {
++		geo.assoc      = (uint32_t)((ccsidr_el1 >> 3u) & 0x3FFULL) + 1u;
++		geo.num_sets   = (uint32_t)((ccsidr_el1 >> 13u) & 0x7FFFULL) + 1u;
++		geo.c_type     = (uint32_t)((ccsidr_el1 >> 28u) & 0xFULL);
++		geo.used_ccidx = 0u;
++	}
++	return geo;
++}
++
++static inline uint32_t
++violin_perf_cache_bytes_u32(uint32_t num_sets, uint32_t line_size, uint32_t assoc)
++{
++	uint64_t set_bytes = (uint64_t)num_sets * (uint64_t)line_size;
++	if (assoc != 0u && set_bytes > (UINT64_MAX / (uint64_t)assoc)) {
++		return UINT32_MAX;
++	}
++	uint64_t total = set_bytes * (uint64_t)assoc;
++	return (total > (uint64_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)total;
++}
++
++static inline uint32_t
++violin_perf_cache_colors(uint32_t num_sets, uint32_t line_size, uint32_t pg_bytes)
++{
++	if (pg_bytes == 0u) {
++		return 0u;
++	}
++	uint64_t way_bytes = (uint64_t)num_sets * (uint64_t)line_size;
++	uint64_t colors = way_bytes / (uint64_t)pg_bytes;
++	return (colors > (uint64_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)colors;
++}
++
++/* =========================================================================
++ * 4. Idle TLB, IdlePop zero-latency fast-path, and non-cacheable WIMG skip (0025)
++ * ========================================================================= */
++static inline bool
++violin_perf_use_local_idle_tlb(uint32_t enabled)
++{
++	return (enabled != 0u);
++}
++
++static inline bool
++violin_perf_should_skip_set_idle_pop(uint32_t enabled, uint64_t cpu_idle_latency)
++{
++	return (enabled != 0u && cpu_idle_latency == 0ULL);
++}
++
++static inline bool
++violin_perf_should_skip_clear_idle_pop(uint32_t enabled, bool wfi, uint64_t cpu_idle_pop)
++{
++	return (enabled != 0u && wfi && cpu_idle_pop == 0ULL);
++}
++
++static inline bool
++violin_perf_wimg_is_noncacheable(
++	unsigned int wimg,
++	unsigned int wimg_io,
++	unsigned int wimg_wcomb,
++	unsigned int wimg_rt)
++{
++	return (wimg == wimg_io || wimg == wimg_wcomb || wimg == wimg_rt);
++}
++
++static inline uint32_t
++violin_perf_first_page_chunk(uint64_t paddr, uint32_t size, uint32_t pg_bytes)
++{
++	if (size == 0u || pg_bytes == 0u || (pg_bytes & (pg_bytes - 1u)) != 0u) {
++		return 0u;
++	}
++	uint32_t offset = (uint32_t)(paddr & (uint64_t)(pg_bytes - 1u));
++	uint32_t avail  = pg_bytes - offset;
++	return (size < avail) ? size : avail;
++}
++
++/* =========================================================================
++ * 5. UI-critical thread_group and work_interval policy helpers (0024)
++ * ========================================================================= */
++static inline bool
++violin_perf_streq_bounded(const char *a, const char *b, size_t max_len)
++{
++	if (a == NULL || b == NULL) {
++		return false;
++	}
++	for (size_t i = 0u; i < max_len; i++) {
++		unsigned char ca = (unsigned char)a[i];
++		unsigned char cb = (unsigned char)b[i];
++		if (ca != cb) {
++			return false;
++		}
++		if (ca == 0u) {
++			return true;
++		}
++	}
++	/* Neither string terminated within max_len bytes -> not equal to any bounded target. */
++	return false;
++}
++
++static inline bool
++violin_perf_is_ui_critical_tg_name(const char *name)
++{
++	if (name == NULL || name[0] == '\0') {
++		return false;
++	}
++	return violin_perf_streq_bounded(name, "backboardd", VIOLIN_PERF_TG_NAME_MAX) ||
++	       violin_perf_streq_bounded(name, "com.apple.backboardd", VIOLIN_PERF_TG_NAME_MAX) ||
++	       violin_perf_streq_bounded(name, "SpringBoard", VIOLIN_PERF_TG_NAME_MAX) ||
++	       violin_perf_streq_bounded(name, "com.apple.SpringBoard", VIOLIN_PERF_TG_NAME_MAX) ||
++	       violin_perf_streq_bounded(name, "WindowServer", VIOLIN_PERF_TG_NAME_MAX) ||
++	       violin_perf_streq_bounded(name, "com.apple.WindowServer", VIOLIN_PERF_TG_NAME_MAX);
++}
++
++static inline uint32_t
++violin_perf_tg_ui_critical_add_flags(
++	uint32_t cur_flags,
++	uint32_t excl_mask,
++	uint32_t flag_default,
++	uint32_t flag_critical,
++	uint32_t flag_strict_timers)
++{
++	uint32_t add = flag_strict_timers;
++	if ((cur_flags & excl_mask) == flag_default) {
++		add |= flag_critical;
++	}
++	return add;
++}
++
++static inline uint32_t
++violin_perf_wi_tg_flags(
++	uint32_t wi_type,
++	uint32_t ca_render_type,
++	uint32_t frame_comp_type,
++	bool has_home,
++	uint32_t home_flags,
++	uint32_t flag_default,
++	uint32_t flag_critical,
++	uint32_t flag_strict_timers)
++{
++	uint32_t mask = flag_critical | flag_strict_timers;
++	if (wi_type == ca_render_type || wi_type == frame_comp_type) {
++		return mask;
++	}
++	if (has_home) {
++		return home_flags & mask;
++	}
++	return flag_default;
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* VIOLIN_XNU_PERF_CORE_H */
+--- /dev/null
++++ b/osfmk/arm/commpage/ViolinXnuPerfCore.h
+@@ -0,0 +1,301 @@
++/*
++ * SPDX-License-Identifier: BSD-2-Clause-Patent
++ *
++ * ViolinXnuPerfCore.h -- Freestanding C11 pure policy & bit-decoding helpers
++ * for isolated XNU RELEASE_ARM64_BCM2837 performance overrides on Xiaomi Pad
++ * 7S Pro (violin / O81A / XRING O1 10-core arm64e, iPadOS 27.0.1 24A446).
++ *
++ * Shared verbatim between dual-compiler Host TDD (GCC ASan+UBSan, Clang
++ * UBSan-trap, freestanding aarch64 -mgeneral-regs-only -fstack-usage) and
++ * the 8 isolated Plan E XNU osfmk/RELEASE object overrides:
++ *   commpage.o, status.o, cpuid.o, arm_init.o, rtclock.o, caches.o,
++ *   thread_group.o, work_interval.o.
++ *
++ * Zero libc dependencies; zero floating-point/SIMD operations.
++ */
++#ifndef VIOLIN_XNU_PERF_CORE_H
++#define VIOLIN_XNU_PERF_CORE_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* =========================================================================
++ * Architectural register bitfields (ARMv8 / ARMv9.2)
++ * ========================================================================= */
++#define VIOLIN_PERF_PFR1_SSBS_SHIFT        4u
++#define VIOLIN_PERF_PFR1_SSBS_FIELD_MASK   0xFULL
++#define VIOLIN_PERF_PSR64_SSBS_64          (1u << 12u)
++
++#define VIOLIN_PERF_ISAR0_AES_SHIFT        4u
++#define VIOLIN_PERF_ISAR0_SHA1_SHIFT       8u
++#define VIOLIN_PERF_ISAR0_SHA2_SHIFT       12u
++#define VIOLIN_PERF_ISAR0_FIELD_MASK       0xFULL
++
++#define VIOLIN_PERF_MMFR2_CCIDX_SHIFT      20u
++#define VIOLIN_PERF_MMFR2_CCIDX_FIELD_MASK 0xFULL
++#define VIOLIN_PERF_CCSIDR_CTYPE_WB        0x4u
++
++#define VIOLIN_PERF_TG_NAME_MAX            32u
++
++/* =========================================================================
++ * Boot-arg boolean sanitization
++ * ========================================================================= */
++static inline uint32_t
++violin_perf_bootarg_enabled(bool arg_present, uint32_t raw_value, bool default_enabled)
++{
++	if (!arg_present) {
++		return default_enabled ? 1u : 0u;
++	}
++	return (raw_value != 0u) ? 1u : 0u;
++}
++
++/* =========================================================================
++ * 1. User EL0 PSTATE.SSBS=1 default (0032-x1e-user-ssbs-default)
++ * ========================================================================= */
++static inline uint32_t
++violin_perf_pfr1_ssbs_level(uint64_t id_aa64pfr1_el1)
++{
++	return (uint32_t)((id_aa64pfr1_el1 >> VIOLIN_PERF_PFR1_SSBS_SHIFT) &
++	                  VIOLIN_PERF_PFR1_SSBS_FIELD_MASK);
++}
++
++static inline uint32_t
++violin_perf_calc_user_ssbs64(uint64_t id_aa64pfr1_el1, uint32_t enabled)
++{
++	if (enabled == 0u) {
++		return 0u;
++	}
++	if (violin_perf_pfr1_ssbs_level(id_aa64pfr1_el1) >= 1u) {
++		return VIOLIN_PERF_PSR64_SSBS_64;
++	}
++	return 0u;
++}
++
++static inline uint32_t
++violin_perf_user64_cpsr(uint32_t base_user64_cpsr, uint32_t ssbs_mask)
++{
++	return base_user64_cpsr | (ssbs_mask & VIOLIN_PERF_PSR64_SSBS_64);
++}
++
++/* =========================================================================
++ * 2. ID_AA64ISAR0_EL1 user crypto feature reporting (0033)
++ * ========================================================================= */
++typedef struct {
++	uint8_t has_aes;
++	uint8_t has_pmull;
++	uint8_t has_sha1;
++	uint8_t has_sha256;
++	uint8_t has_armv8_crypto;
++} violin_perf_isar0_crypto_t;
++
++static inline violin_perf_isar0_crypto_t
++violin_perf_decode_isar0_crypto(uint64_t id_aa64isar0_el1, uint32_t enabled)
++{
++	violin_perf_isar0_crypto_t out = { 0u, 0u, 0u, 0u, 0u };
++	if (enabled == 0u) {
++		return out;
++	}
++
++	uint64_t aes_field  = (id_aa64isar0_el1 >> VIOLIN_PERF_ISAR0_AES_SHIFT) &
++	                      VIOLIN_PERF_ISAR0_FIELD_MASK;
++	uint64_t sha1_field = (id_aa64isar0_el1 >> VIOLIN_PERF_ISAR0_SHA1_SHIFT) &
++	                      VIOLIN_PERF_ISAR0_FIELD_MASK;
++	uint64_t sha2_field = (id_aa64isar0_el1 >> VIOLIN_PERF_ISAR0_SHA2_SHIFT) &
++	                      VIOLIN_PERF_ISAR0_FIELD_MASK;
++
++	out.has_aes    = (aes_field >= 1ULL) ? 1u : 0u;
++	out.has_pmull  = (aes_field >= 2ULL) ? 1u : 0u;
++	out.has_sha1   = (sha1_field >= 1ULL) ? 1u : 0u;
++	out.has_sha256 = (sha2_field >= 1ULL) ? 1u : 0u;
++	out.has_armv8_crypto = (out.has_aes && out.has_pmull &&
++	                        out.has_sha1 && out.has_sha256) ? 1u : 0u;
++	return out;
++}
++
++/* =========================================================================
++ * 3. FEAT_CCIDX 64-bit CCSIDR_EL1 cache geometry decoding (0031)
++ * ========================================================================= */
++typedef struct {
++	uint32_t line_size;
++	uint32_t assoc;
++	uint32_t num_sets;
++	uint32_t c_type;
++	uint8_t  used_ccidx;
++} violin_perf_ccsidr_t;
++
++static inline bool
++violin_perf_mmfr2_has_ccidx(uint64_t id_aa64mmfr2_el1)
++{
++	uint64_t ccidx = (id_aa64mmfr2_el1 >> VIOLIN_PERF_MMFR2_CCIDX_SHIFT) &
++	                 VIOLIN_PERF_MMFR2_CCIDX_FIELD_MASK;
++	return (ccidx == 1ULL);
++}
++
++static inline violin_perf_ccsidr_t
++violin_perf_decode_ccsidr(uint64_t id_aa64mmfr2_el1, uint64_t ccsidr_el1, uint32_t ccidx_enabled)
++{
++	violin_perf_ccsidr_t geo;
++	uint32_t ls_bits = (uint32_t)(ccsidr_el1 & 0x7ULL);
++	geo.line_size = 4u * (1u << (ls_bits + 2u));
++
++	if (ccidx_enabled != 0u && violin_perf_mmfr2_has_ccidx(id_aa64mmfr2_el1)) {
++		geo.assoc      = (uint32_t)((ccsidr_el1 >> 3u) & 0x1FFFFFULL) + 1u;
++		geo.num_sets   = (uint32_t)((ccsidr_el1 >> 32u) & 0xFFFFFFULL) + 1u;
++		geo.c_type     = VIOLIN_PERF_CCSIDR_CTYPE_WB;
++		geo.used_ccidx = 1u;
++	} else {
++		geo.assoc      = (uint32_t)((ccsidr_el1 >> 3u) & 0x3FFULL) + 1u;
++		geo.num_sets   = (uint32_t)((ccsidr_el1 >> 13u) & 0x7FFFULL) + 1u;
++		geo.c_type     = (uint32_t)((ccsidr_el1 >> 28u) & 0xFULL);
++		geo.used_ccidx = 0u;
++	}
++	return geo;
++}
++
++static inline uint32_t
++violin_perf_cache_bytes_u32(uint32_t num_sets, uint32_t line_size, uint32_t assoc)
++{
++	uint64_t set_bytes = (uint64_t)num_sets * (uint64_t)line_size;
++	if (assoc != 0u && set_bytes > (UINT64_MAX / (uint64_t)assoc)) {
++		return UINT32_MAX;
++	}
++	uint64_t total = set_bytes * (uint64_t)assoc;
++	return (total > (uint64_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)total;
++}
++
++static inline uint32_t
++violin_perf_cache_colors(uint32_t num_sets, uint32_t line_size, uint32_t pg_bytes)
++{
++	if (pg_bytes == 0u) {
++		return 0u;
++	}
++	uint64_t way_bytes = (uint64_t)num_sets * (uint64_t)line_size;
++	uint64_t colors = way_bytes / (uint64_t)pg_bytes;
++	return (colors > (uint64_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)colors;
++}
++
++/* =========================================================================
++ * 4. Idle TLB, IdlePop zero-latency fast-path, and non-cacheable WIMG skip (0025)
++ * ========================================================================= */
++static inline bool
++violin_perf_use_local_idle_tlb(uint32_t enabled)
++{
++	return (enabled != 0u);
++}
++
++static inline bool
++violin_perf_should_skip_set_idle_pop(uint32_t enabled, uint64_t cpu_idle_latency)
++{
++	return (enabled != 0u && cpu_idle_latency == 0ULL);
++}
++
++static inline bool
++violin_perf_should_skip_clear_idle_pop(uint32_t enabled, bool wfi, uint64_t cpu_idle_pop)
++{
++	return (enabled != 0u && wfi && cpu_idle_pop == 0ULL);
++}
++
++static inline bool
++violin_perf_wimg_is_noncacheable(
++	unsigned int wimg,
++	unsigned int wimg_io,
++	unsigned int wimg_wcomb,
++	unsigned int wimg_rt)
++{
++	return (wimg == wimg_io || wimg == wimg_wcomb || wimg == wimg_rt);
++}
++
++static inline uint32_t
++violin_perf_first_page_chunk(uint64_t paddr, uint32_t size, uint32_t pg_bytes)
++{
++	if (size == 0u || pg_bytes == 0u || (pg_bytes & (pg_bytes - 1u)) != 0u) {
++		return 0u;
++	}
++	uint32_t offset = (uint32_t)(paddr & (uint64_t)(pg_bytes - 1u));
++	uint32_t avail  = pg_bytes - offset;
++	return (size < avail) ? size : avail;
++}
++
++/* =========================================================================
++ * 5. UI-critical thread_group and work_interval policy helpers (0024)
++ * ========================================================================= */
++static inline bool
++violin_perf_streq_bounded(const char *a, const char *b, size_t max_len)
++{
++	if (a == NULL || b == NULL) {
++		return false;
++	}
++	for (size_t i = 0u; i < max_len; i++) {
++		unsigned char ca = (unsigned char)a[i];
++		unsigned char cb = (unsigned char)b[i];
++		if (ca != cb) {
++			return false;
++		}
++		if (ca == 0u) {
++			return true;
++		}
++	}
++	/* Neither string terminated within max_len bytes -> not equal to any bounded target. */
++	return false;
++}
++
++static inline bool
++violin_perf_is_ui_critical_tg_name(const char *name)
++{
++	if (name == NULL || name[0] == '\0') {
++		return false;
++	}
++	return violin_perf_streq_bounded(name, "backboardd", VIOLIN_PERF_TG_NAME_MAX) ||
++	       violin_perf_streq_bounded(name, "com.apple.backboardd", VIOLIN_PERF_TG_NAME_MAX) ||
++	       violin_perf_streq_bounded(name, "SpringBoard", VIOLIN_PERF_TG_NAME_MAX) ||
++	       violin_perf_streq_bounded(name, "com.apple.SpringBoard", VIOLIN_PERF_TG_NAME_MAX) ||
++	       violin_perf_streq_bounded(name, "WindowServer", VIOLIN_PERF_TG_NAME_MAX) ||
++	       violin_perf_streq_bounded(name, "com.apple.WindowServer", VIOLIN_PERF_TG_NAME_MAX);
++}
++
++static inline uint32_t
++violin_perf_tg_ui_critical_add_flags(
++	uint32_t cur_flags,
++	uint32_t excl_mask,
++	uint32_t flag_default,
++	uint32_t flag_critical,
++	uint32_t flag_strict_timers)
++{
++	uint32_t add = flag_strict_timers;
++	if ((cur_flags & excl_mask) == flag_default) {
++		add |= flag_critical;
++	}
++	return add;
++}
++
++static inline uint32_t
++violin_perf_wi_tg_flags(
++	uint32_t wi_type,
++	uint32_t ca_render_type,
++	uint32_t frame_comp_type,
++	bool has_home,
++	uint32_t home_flags,
++	uint32_t flag_default,
++	uint32_t flag_critical,
++	uint32_t flag_strict_timers)
++{
++	uint32_t mask = flag_critical | flag_strict_timers;
++	if (wi_type == ca_render_type || wi_type == frame_comp_type) {
++		return mask;
++	}
++	if (has_home) {
++		return home_flags & mask;
++	}
++	return flag_default;
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* VIOLIN_XNU_PERF_CORE_H */
+--- /dev/null
++++ b/osfmk/arm64/ViolinXnuPerfCore.h
+@@ -0,0 +1,301 @@
++/*
++ * SPDX-License-Identifier: BSD-2-Clause-Patent
++ *
++ * ViolinXnuPerfCore.h -- Freestanding C11 pure policy & bit-decoding helpers
++ * for isolated XNU RELEASE_ARM64_BCM2837 performance overrides on Xiaomi Pad
++ * 7S Pro (violin / O81A / XRING O1 10-core arm64e, iPadOS 27.0.1 24A446).
++ *
++ * Shared verbatim between dual-compiler Host TDD (GCC ASan+UBSan, Clang
++ * UBSan-trap, freestanding aarch64 -mgeneral-regs-only -fstack-usage) and
++ * the 8 isolated Plan E XNU osfmk/RELEASE object overrides:
++ *   commpage.o, status.o, cpuid.o, arm_init.o, rtclock.o, caches.o,
++ *   thread_group.o, work_interval.o.
++ *
++ * Zero libc dependencies; zero floating-point/SIMD operations.
++ */
++#ifndef VIOLIN_XNU_PERF_CORE_H
++#define VIOLIN_XNU_PERF_CORE_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* =========================================================================
++ * Architectural register bitfields (ARMv8 / ARMv9.2)
++ * ========================================================================= */
++#define VIOLIN_PERF_PFR1_SSBS_SHIFT        4u
++#define VIOLIN_PERF_PFR1_SSBS_FIELD_MASK   0xFULL
++#define VIOLIN_PERF_PSR64_SSBS_64          (1u << 12u)
++
++#define VIOLIN_PERF_ISAR0_AES_SHIFT        4u
++#define VIOLIN_PERF_ISAR0_SHA1_SHIFT       8u
++#define VIOLIN_PERF_ISAR0_SHA2_SHIFT       12u
++#define VIOLIN_PERF_ISAR0_FIELD_MASK       0xFULL
++
++#define VIOLIN_PERF_MMFR2_CCIDX_SHIFT      20u
++#define VIOLIN_PERF_MMFR2_CCIDX_FIELD_MASK 0xFULL
++#define VIOLIN_PERF_CCSIDR_CTYPE_WB        0x4u
++
++#define VIOLIN_PERF_TG_NAME_MAX            32u
++
++/* =========================================================================
++ * Boot-arg boolean sanitization
++ * ========================================================================= */
++static inline uint32_t
++violin_perf_bootarg_enabled(bool arg_present, uint32_t raw_value, bool default_enabled)
++{
++	if (!arg_present) {
++		return default_enabled ? 1u : 0u;
++	}
++	return (raw_value != 0u) ? 1u : 0u;
++}
++
++/* =========================================================================
++ * 1. User EL0 PSTATE.SSBS=1 default (0032-x1e-user-ssbs-default)
++ * ========================================================================= */
++static inline uint32_t
++violin_perf_pfr1_ssbs_level(uint64_t id_aa64pfr1_el1)
++{
++	return (uint32_t)((id_aa64pfr1_el1 >> VIOLIN_PERF_PFR1_SSBS_SHIFT) &
++	                  VIOLIN_PERF_PFR1_SSBS_FIELD_MASK);
++}
++
++static inline uint32_t
++violin_perf_calc_user_ssbs64(uint64_t id_aa64pfr1_el1, uint32_t enabled)
++{
++	if (enabled == 0u) {
++		return 0u;
++	}
++	if (violin_perf_pfr1_ssbs_level(id_aa64pfr1_el1) >= 1u) {
++		return VIOLIN_PERF_PSR64_SSBS_64;
++	}
++	return 0u;
++}
++
++static inline uint32_t
++violin_perf_user64_cpsr(uint32_t base_user64_cpsr, uint32_t ssbs_mask)
++{
++	return base_user64_cpsr | (ssbs_mask & VIOLIN_PERF_PSR64_SSBS_64);
++}
++
++/* =========================================================================
++ * 2. ID_AA64ISAR0_EL1 user crypto feature reporting (0033)
++ * ========================================================================= */
++typedef struct {
++	uint8_t has_aes;
++	uint8_t has_pmull;
++	uint8_t has_sha1;
++	uint8_t has_sha256;
++	uint8_t has_armv8_crypto;
++} violin_perf_isar0_crypto_t;
++
++static inline violin_perf_isar0_crypto_t
++violin_perf_decode_isar0_crypto(uint64_t id_aa64isar0_el1, uint32_t enabled)
++{
++	violin_perf_isar0_crypto_t out = { 0u, 0u, 0u, 0u, 0u };
++	if (enabled == 0u) {
++		return out;
++	}
++
++	uint64_t aes_field  = (id_aa64isar0_el1 >> VIOLIN_PERF_ISAR0_AES_SHIFT) &
++	                      VIOLIN_PERF_ISAR0_FIELD_MASK;
++	uint64_t sha1_field = (id_aa64isar0_el1 >> VIOLIN_PERF_ISAR0_SHA1_SHIFT) &
++	                      VIOLIN_PERF_ISAR0_FIELD_MASK;
++	uint64_t sha2_field = (id_aa64isar0_el1 >> VIOLIN_PERF_ISAR0_SHA2_SHIFT) &
++	                      VIOLIN_PERF_ISAR0_FIELD_MASK;
++
++	out.has_aes    = (aes_field >= 1ULL) ? 1u : 0u;
++	out.has_pmull  = (aes_field >= 2ULL) ? 1u : 0u;
++	out.has_sha1   = (sha1_field >= 1ULL) ? 1u : 0u;
++	out.has_sha256 = (sha2_field >= 1ULL) ? 1u : 0u;
++	out.has_armv8_crypto = (out.has_aes && out.has_pmull &&
++	                        out.has_sha1 && out.has_sha256) ? 1u : 0u;
++	return out;
++}
++
++/* =========================================================================
++ * 3. FEAT_CCIDX 64-bit CCSIDR_EL1 cache geometry decoding (0031)
++ * ========================================================================= */
++typedef struct {
++	uint32_t line_size;
++	uint32_t assoc;
++	uint32_t num_sets;
++	uint32_t c_type;
++	uint8_t  used_ccidx;
++} violin_perf_ccsidr_t;
++
++static inline bool
++violin_perf_mmfr2_has_ccidx(uint64_t id_aa64mmfr2_el1)
++{
++	uint64_t ccidx = (id_aa64mmfr2_el1 >> VIOLIN_PERF_MMFR2_CCIDX_SHIFT) &
++	                 VIOLIN_PERF_MMFR2_CCIDX_FIELD_MASK;
++	return (ccidx == 1ULL);
++}
++
++static inline violin_perf_ccsidr_t
++violin_perf_decode_ccsidr(uint64_t id_aa64mmfr2_el1, uint64_t ccsidr_el1, uint32_t ccidx_enabled)
++{
++	violin_perf_ccsidr_t geo;
++	uint32_t ls_bits = (uint32_t)(ccsidr_el1 & 0x7ULL);
++	geo.line_size = 4u * (1u << (ls_bits + 2u));
++
++	if (ccidx_enabled != 0u && violin_perf_mmfr2_has_ccidx(id_aa64mmfr2_el1)) {
++		geo.assoc      = (uint32_t)((ccsidr_el1 >> 3u) & 0x1FFFFFULL) + 1u;
++		geo.num_sets   = (uint32_t)((ccsidr_el1 >> 32u) & 0xFFFFFFULL) + 1u;
++		geo.c_type     = VIOLIN_PERF_CCSIDR_CTYPE_WB;
++		geo.used_ccidx = 1u;
++	} else {
++		geo.assoc      = (uint32_t)((ccsidr_el1 >> 3u) & 0x3FFULL) + 1u;
++		geo.num_sets   = (uint32_t)((ccsidr_el1 >> 13u) & 0x7FFFULL) + 1u;
++		geo.c_type     = (uint32_t)((ccsidr_el1 >> 28u) & 0xFULL);
++		geo.used_ccidx = 0u;
++	}
++	return geo;
++}
++
++static inline uint32_t
++violin_perf_cache_bytes_u32(uint32_t num_sets, uint32_t line_size, uint32_t assoc)
++{
++	uint64_t set_bytes = (uint64_t)num_sets * (uint64_t)line_size;
++	if (assoc != 0u && set_bytes > (UINT64_MAX / (uint64_t)assoc)) {
++		return UINT32_MAX;
++	}
++	uint64_t total = set_bytes * (uint64_t)assoc;
++	return (total > (uint64_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)total;
++}
++
++static inline uint32_t
++violin_perf_cache_colors(uint32_t num_sets, uint32_t line_size, uint32_t pg_bytes)
++{
++	if (pg_bytes == 0u) {
++		return 0u;
++	}
++	uint64_t way_bytes = (uint64_t)num_sets * (uint64_t)line_size;
++	uint64_t colors = way_bytes / (uint64_t)pg_bytes;
++	return (colors > (uint64_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)colors;
++}
++
++/* =========================================================================
++ * 4. Idle TLB, IdlePop zero-latency fast-path, and non-cacheable WIMG skip (0025)
++ * ========================================================================= */
++static inline bool
++violin_perf_use_local_idle_tlb(uint32_t enabled)
++{
++	return (enabled != 0u);
++}
++
++static inline bool
++violin_perf_should_skip_set_idle_pop(uint32_t enabled, uint64_t cpu_idle_latency)
++{
++	return (enabled != 0u && cpu_idle_latency == 0ULL);
++}
++
++static inline bool
++violin_perf_should_skip_clear_idle_pop(uint32_t enabled, bool wfi, uint64_t cpu_idle_pop)
++{
++	return (enabled != 0u && wfi && cpu_idle_pop == 0ULL);
++}
++
++static inline bool
++violin_perf_wimg_is_noncacheable(
++	unsigned int wimg,
++	unsigned int wimg_io,
++	unsigned int wimg_wcomb,
++	unsigned int wimg_rt)
++{
++	return (wimg == wimg_io || wimg == wimg_wcomb || wimg == wimg_rt);
++}
++
++static inline uint32_t
++violin_perf_first_page_chunk(uint64_t paddr, uint32_t size, uint32_t pg_bytes)
++{
++	if (size == 0u || pg_bytes == 0u || (pg_bytes & (pg_bytes - 1u)) != 0u) {
++		return 0u;
++	}
++	uint32_t offset = (uint32_t)(paddr & (uint64_t)(pg_bytes - 1u));
++	uint32_t avail  = pg_bytes - offset;
++	return (size < avail) ? size : avail;
++}
++
++/* =========================================================================
++ * 5. UI-critical thread_group and work_interval policy helpers (0024)
++ * ========================================================================= */
++static inline bool
++violin_perf_streq_bounded(const char *a, const char *b, size_t max_len)
++{
++	if (a == NULL || b == NULL) {
++		return false;
++	}
++	for (size_t i = 0u; i < max_len; i++) {
++		unsigned char ca = (unsigned char)a[i];
++		unsigned char cb = (unsigned char)b[i];
++		if (ca != cb) {
++			return false;
++		}
++		if (ca == 0u) {
++			return true;
++		}
++	}
++	/* Neither string terminated within max_len bytes -> not equal to any bounded target. */
++	return false;
++}
++
++static inline bool
++violin_perf_is_ui_critical_tg_name(const char *name)
++{
++	if (name == NULL || name[0] == '\0') {
++		return false;
++	}
++	return violin_perf_streq_bounded(name, "backboardd", VIOLIN_PERF_TG_NAME_MAX) ||
++	       violin_perf_streq_bounded(name, "com.apple.backboardd", VIOLIN_PERF_TG_NAME_MAX) ||
++	       violin_perf_streq_bounded(name, "SpringBoard", VIOLIN_PERF_TG_NAME_MAX) ||
++	       violin_perf_streq_bounded(name, "com.apple.SpringBoard", VIOLIN_PERF_TG_NAME_MAX) ||
++	       violin_perf_streq_bounded(name, "WindowServer", VIOLIN_PERF_TG_NAME_MAX) ||
++	       violin_perf_streq_bounded(name, "com.apple.WindowServer", VIOLIN_PERF_TG_NAME_MAX);
++}
++
++static inline uint32_t
++violin_perf_tg_ui_critical_add_flags(
++	uint32_t cur_flags,
++	uint32_t excl_mask,
++	uint32_t flag_default,
++	uint32_t flag_critical,
++	uint32_t flag_strict_timers)
++{
++	uint32_t add = flag_strict_timers;
++	if ((cur_flags & excl_mask) == flag_default) {
++		add |= flag_critical;
++	}
++	return add;
++}
++
++static inline uint32_t
++violin_perf_wi_tg_flags(
++	uint32_t wi_type,
++	uint32_t ca_render_type,
++	uint32_t frame_comp_type,
++	bool has_home,
++	uint32_t home_flags,
++	uint32_t flag_default,
++	uint32_t flag_critical,
++	uint32_t flag_strict_timers)
++{
++	uint32_t mask = flag_critical | flag_strict_timers;
++	if (wi_type == ca_render_type || wi_type == frame_comp_type) {
++		return mask;
++	}
++	if (has_home) {
++		return home_flags & mask;
++	}
++	return flag_default;
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* VIOLIN_XNU_PERF_CORE_H */
+--- /dev/null
++++ b/osfmk/kern/ViolinXnuPerfCore.h
+@@ -0,0 +1,301 @@
++/*
++ * SPDX-License-Identifier: BSD-2-Clause-Patent
++ *
++ * ViolinXnuPerfCore.h -- Freestanding C11 pure policy & bit-decoding helpers
++ * for isolated XNU RELEASE_ARM64_BCM2837 performance overrides on Xiaomi Pad
++ * 7S Pro (violin / O81A / XRING O1 10-core arm64e, iPadOS 27.0.1 24A446).
++ *
++ * Shared verbatim between dual-compiler Host TDD (GCC ASan+UBSan, Clang
++ * UBSan-trap, freestanding aarch64 -mgeneral-regs-only -fstack-usage) and
++ * the 8 isolated Plan E XNU osfmk/RELEASE object overrides:
++ *   commpage.o, status.o, cpuid.o, arm_init.o, rtclock.o, caches.o,
++ *   thread_group.o, work_interval.o.
++ *
++ * Zero libc dependencies; zero floating-point/SIMD operations.
++ */
++#ifndef VIOLIN_XNU_PERF_CORE_H
++#define VIOLIN_XNU_PERF_CORE_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* =========================================================================
++ * Architectural register bitfields (ARMv8 / ARMv9.2)
++ * ========================================================================= */
++#define VIOLIN_PERF_PFR1_SSBS_SHIFT        4u
++#define VIOLIN_PERF_PFR1_SSBS_FIELD_MASK   0xFULL
++#define VIOLIN_PERF_PSR64_SSBS_64          (1u << 12u)
++
++#define VIOLIN_PERF_ISAR0_AES_SHIFT        4u
++#define VIOLIN_PERF_ISAR0_SHA1_SHIFT       8u
++#define VIOLIN_PERF_ISAR0_SHA2_SHIFT       12u
++#define VIOLIN_PERF_ISAR0_FIELD_MASK       0xFULL
++
++#define VIOLIN_PERF_MMFR2_CCIDX_SHIFT      20u
++#define VIOLIN_PERF_MMFR2_CCIDX_FIELD_MASK 0xFULL
++#define VIOLIN_PERF_CCSIDR_CTYPE_WB        0x4u
++
++#define VIOLIN_PERF_TG_NAME_MAX            32u
++
++/* =========================================================================
++ * Boot-arg boolean sanitization
++ * ========================================================================= */
++static inline uint32_t
++violin_perf_bootarg_enabled(bool arg_present, uint32_t raw_value, bool default_enabled)
++{
++	if (!arg_present) {
++		return default_enabled ? 1u : 0u;
++	}
++	return (raw_value != 0u) ? 1u : 0u;
++}
++
++/* =========================================================================
++ * 1. User EL0 PSTATE.SSBS=1 default (0032-x1e-user-ssbs-default)
++ * ========================================================================= */
++static inline uint32_t
++violin_perf_pfr1_ssbs_level(uint64_t id_aa64pfr1_el1)
++{
++	return (uint32_t)((id_aa64pfr1_el1 >> VIOLIN_PERF_PFR1_SSBS_SHIFT) &
++	                  VIOLIN_PERF_PFR1_SSBS_FIELD_MASK);
++}
++
++static inline uint32_t
++violin_perf_calc_user_ssbs64(uint64_t id_aa64pfr1_el1, uint32_t enabled)
++{
++	if (enabled == 0u) {
++		return 0u;
++	}
++	if (violin_perf_pfr1_ssbs_level(id_aa64pfr1_el1) >= 1u) {
++		return VIOLIN_PERF_PSR64_SSBS_64;
++	}
++	return 0u;
++}
++
++static inline uint32_t
++violin_perf_user64_cpsr(uint32_t base_user64_cpsr, uint32_t ssbs_mask)
++{
++	return base_user64_cpsr | (ssbs_mask & VIOLIN_PERF_PSR64_SSBS_64);
++}
++
++/* =========================================================================
++ * 2. ID_AA64ISAR0_EL1 user crypto feature reporting (0033)
++ * ========================================================================= */
++typedef struct {
++	uint8_t has_aes;
++	uint8_t has_pmull;
++	uint8_t has_sha1;
++	uint8_t has_sha256;
++	uint8_t has_armv8_crypto;
++} violin_perf_isar0_crypto_t;
++
++static inline violin_perf_isar0_crypto_t
++violin_perf_decode_isar0_crypto(uint64_t id_aa64isar0_el1, uint32_t enabled)
++{
++	violin_perf_isar0_crypto_t out = { 0u, 0u, 0u, 0u, 0u };
++	if (enabled == 0u) {
++		return out;
++	}
++
++	uint64_t aes_field  = (id_aa64isar0_el1 >> VIOLIN_PERF_ISAR0_AES_SHIFT) &
++	                      VIOLIN_PERF_ISAR0_FIELD_MASK;
++	uint64_t sha1_field = (id_aa64isar0_el1 >> VIOLIN_PERF_ISAR0_SHA1_SHIFT) &
++	                      VIOLIN_PERF_ISAR0_FIELD_MASK;
++	uint64_t sha2_field = (id_aa64isar0_el1 >> VIOLIN_PERF_ISAR0_SHA2_SHIFT) &
++	                      VIOLIN_PERF_ISAR0_FIELD_MASK;
++
++	out.has_aes    = (aes_field >= 1ULL) ? 1u : 0u;
++	out.has_pmull  = (aes_field >= 2ULL) ? 1u : 0u;
++	out.has_sha1   = (sha1_field >= 1ULL) ? 1u : 0u;
++	out.has_sha256 = (sha2_field >= 1ULL) ? 1u : 0u;
++	out.has_armv8_crypto = (out.has_aes && out.has_pmull &&
++	                        out.has_sha1 && out.has_sha256) ? 1u : 0u;
++	return out;
++}
++
++/* =========================================================================
++ * 3. FEAT_CCIDX 64-bit CCSIDR_EL1 cache geometry decoding (0031)
++ * ========================================================================= */
++typedef struct {
++	uint32_t line_size;
++	uint32_t assoc;
++	uint32_t num_sets;
++	uint32_t c_type;
++	uint8_t  used_ccidx;
++} violin_perf_ccsidr_t;
++
++static inline bool
++violin_perf_mmfr2_has_ccidx(uint64_t id_aa64mmfr2_el1)
++{
++	uint64_t ccidx = (id_aa64mmfr2_el1 >> VIOLIN_PERF_MMFR2_CCIDX_SHIFT) &
++	                 VIOLIN_PERF_MMFR2_CCIDX_FIELD_MASK;
++	return (ccidx == 1ULL);
++}
++
++static inline violin_perf_ccsidr_t
++violin_perf_decode_ccsidr(uint64_t id_aa64mmfr2_el1, uint64_t ccsidr_el1, uint32_t ccidx_enabled)
++{
++	violin_perf_ccsidr_t geo;
++	uint32_t ls_bits = (uint32_t)(ccsidr_el1 & 0x7ULL);
++	geo.line_size = 4u * (1u << (ls_bits + 2u));
++
++	if (ccidx_enabled != 0u && violin_perf_mmfr2_has_ccidx(id_aa64mmfr2_el1)) {
++		geo.assoc      = (uint32_t)((ccsidr_el1 >> 3u) & 0x1FFFFFULL) + 1u;
++		geo.num_sets   = (uint32_t)((ccsidr_el1 >> 32u) & 0xFFFFFFULL) + 1u;
++		geo.c_type     = VIOLIN_PERF_CCSIDR_CTYPE_WB;
++		geo.used_ccidx = 1u;
++	} else {
++		geo.assoc      = (uint32_t)((ccsidr_el1 >> 3u) & 0x3FFULL) + 1u;
++		geo.num_sets   = (uint32_t)((ccsidr_el1 >> 13u) & 0x7FFFULL) + 1u;
++		geo.c_type     = (uint32_t)((ccsidr_el1 >> 28u) & 0xFULL);
++		geo.used_ccidx = 0u;
++	}
++	return geo;
++}
++
++static inline uint32_t
++violin_perf_cache_bytes_u32(uint32_t num_sets, uint32_t line_size, uint32_t assoc)
++{
++	uint64_t set_bytes = (uint64_t)num_sets * (uint64_t)line_size;
++	if (assoc != 0u && set_bytes > (UINT64_MAX / (uint64_t)assoc)) {
++		return UINT32_MAX;
++	}
++	uint64_t total = set_bytes * (uint64_t)assoc;
++	return (total > (uint64_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)total;
++}
++
++static inline uint32_t
++violin_perf_cache_colors(uint32_t num_sets, uint32_t line_size, uint32_t pg_bytes)
++{
++	if (pg_bytes == 0u) {
++		return 0u;
++	}
++	uint64_t way_bytes = (uint64_t)num_sets * (uint64_t)line_size;
++	uint64_t colors = way_bytes / (uint64_t)pg_bytes;
++	return (colors > (uint64_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)colors;
++}
++
++/* =========================================================================
++ * 4. Idle TLB, IdlePop zero-latency fast-path, and non-cacheable WIMG skip (0025)
++ * ========================================================================= */
++static inline bool
++violin_perf_use_local_idle_tlb(uint32_t enabled)
++{
++	return (enabled != 0u);
++}
++
++static inline bool
++violin_perf_should_skip_set_idle_pop(uint32_t enabled, uint64_t cpu_idle_latency)
++{
++	return (enabled != 0u && cpu_idle_latency == 0ULL);
++}
++
++static inline bool
++violin_perf_should_skip_clear_idle_pop(uint32_t enabled, bool wfi, uint64_t cpu_idle_pop)
++{
++	return (enabled != 0u && wfi && cpu_idle_pop == 0ULL);
++}
++
++static inline bool
++violin_perf_wimg_is_noncacheable(
++	unsigned int wimg,
++	unsigned int wimg_io,
++	unsigned int wimg_wcomb,
++	unsigned int wimg_rt)
++{
++	return (wimg == wimg_io || wimg == wimg_wcomb || wimg == wimg_rt);
++}
++
++static inline uint32_t
++violin_perf_first_page_chunk(uint64_t paddr, uint32_t size, uint32_t pg_bytes)
++{
++	if (size == 0u || pg_bytes == 0u || (pg_bytes & (pg_bytes - 1u)) != 0u) {
++		return 0u;
++	}
++	uint32_t offset = (uint32_t)(paddr & (uint64_t)(pg_bytes - 1u));
++	uint32_t avail  = pg_bytes - offset;
++	return (size < avail) ? size : avail;
++}
++
++/* =========================================================================
++ * 5. UI-critical thread_group and work_interval policy helpers (0024)
++ * ========================================================================= */
++static inline bool
++violin_perf_streq_bounded(const char *a, const char *b, size_t max_len)
++{
++	if (a == NULL || b == NULL) {
++		return false;
++	}
++	for (size_t i = 0u; i < max_len; i++) {
++		unsigned char ca = (unsigned char)a[i];
++		unsigned char cb = (unsigned char)b[i];
++		if (ca != cb) {
++			return false;
++		}
++		if (ca == 0u) {
++			return true;
++		}
++	}
++	/* Neither string terminated within max_len bytes -> not equal to any bounded target. */
++	return false;
++}
++
++static inline bool
++violin_perf_is_ui_critical_tg_name(const char *name)
++{
++	if (name == NULL || name[0] == '\0') {
++		return false;
++	}
++	return violin_perf_streq_bounded(name, "backboardd", VIOLIN_PERF_TG_NAME_MAX) ||
++	       violin_perf_streq_bounded(name, "com.apple.backboardd", VIOLIN_PERF_TG_NAME_MAX) ||
++	       violin_perf_streq_bounded(name, "SpringBoard", VIOLIN_PERF_TG_NAME_MAX) ||
++	       violin_perf_streq_bounded(name, "com.apple.SpringBoard", VIOLIN_PERF_TG_NAME_MAX) ||
++	       violin_perf_streq_bounded(name, "WindowServer", VIOLIN_PERF_TG_NAME_MAX) ||
++	       violin_perf_streq_bounded(name, "com.apple.WindowServer", VIOLIN_PERF_TG_NAME_MAX);
++}
++
++static inline uint32_t
++violin_perf_tg_ui_critical_add_flags(
++	uint32_t cur_flags,
++	uint32_t excl_mask,
++	uint32_t flag_default,
++	uint32_t flag_critical,
++	uint32_t flag_strict_timers)
++{
++	uint32_t add = flag_strict_timers;
++	if ((cur_flags & excl_mask) == flag_default) {
++		add |= flag_critical;
++	}
++	return add;
++}
++
++static inline uint32_t
++violin_perf_wi_tg_flags(
++	uint32_t wi_type,
++	uint32_t ca_render_type,
++	uint32_t frame_comp_type,
++	bool has_home,
++	uint32_t home_flags,
++	uint32_t flag_default,
++	uint32_t flag_critical,
++	uint32_t flag_strict_timers)
++{
++	uint32_t mask = flag_critical | flag_strict_timers;
++	if (wi_type == ca_render_type || wi_type == frame_comp_type) {
++		return mask;
++	}
++	if (has_home) {
++		return home_flags & mask;
++	}
++	return flag_default;
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* VIOLIN_XNU_PERF_CORE_H */

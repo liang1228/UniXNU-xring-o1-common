@@ -1,0 +1,87 @@
+--- a/bsd/kern/subr_log.c
++++ b/bsd/kern/subr_log.c
+@@ -137,6 +137,29 @@
+ SECURITY_READ_ONLY_LATE(uint8_t) __firehose_num_kernel_io_pages =
+     FIREHOSE_BUFFER_KERNEL_DEFAULT_IO_PAGES;
+ 
++/* wave3.0 Storm #1 diagnostic counters (__DATA,__bss; +0 B __DATA_CONST) */
++volatile uint64_t violin_oslog_spurious_suppressed = 0ULL;
++volatile uint64_t violin_oslog_stale_select_cleared = 0ULL;
++
++/*
++ * Check whether any kernel firehose ring (io or mem) actually holds unflushed
++ * chunks. Passing {0, 0} to __firehose_merge_updates() is verified read-only
++ * (0 CAS, 0 writes, 0 critical-region locks in libfirehose_kernel.a) and is
++ * safe to invoke under bsd_log_lock_safe().
++ */
++static inline bool
++oslog_firehose_has_pending_locked(void)
++{
++	firehose_push_reply_t zero_reply = {
++		.fpr_mem_flushed_pos = 0,
++		.fpr_io_flushed_pos = 0,
++	};
++	if (kernel_firehose_addr == 0) {
++		return false;
++	}
++	return __firehose_merge_updates(zero_reply);
++}
++
+ /* defined in osfmk/kern/printf.c  */
+ extern bool bsd_log_lock(bool);
+ extern void bsd_log_lock_safe(void);
+@@ -218,6 +241,7 @@
+ 	}
+ 	oslogsoftc.sc_pgid = proc_getpid(p);          /* signal process only */
+ 	oslog_open = true;
++	os_log_wakeup = oslog_firehose_has_pending_locked();
+ 
+ 	bsd_log_unlock();
+ 	return 0;
+@@ -230,6 +254,7 @@
+ 	oslogsoftc.sc_state &= ~(LOG_NBIO | LOG_ASYNC);
+ 	selthreadclear(&oslogsoftc.sc_selp);
+ 	oslog_open = false;
++	os_log_wakeup = false;
+ 	bsd_log_unlock();
+ 	return 0;
+ }
+@@ -323,8 +348,12 @@
+ 
+ 	bsd_log_lock_safe();
+ 	if (os_log_wakeup) {
+-		bsd_log_unlock();
+-		return 1;
++		if (oslog_firehose_has_pending_locked()) {
++			bsd_log_unlock();
++			return 1;
++		}
++		os_log_wakeup = false;
++		violin_oslog_stale_select_cleared = violin_oslog_stale_select_cleared + 1ULL;
+ 	}
+ 	selrecord(p, &oslogsoftc.sc_selp, wql);
+ 	bsd_log_unlock();
+@@ -382,6 +411,12 @@
+ 		bsd_log_unlock();
+ 		return;
+ 	}
++	if (!oslog_firehose_has_pending_locked()) {
++		os_log_wakeup = false;
++		violin_oslog_spurious_suppressed = violin_oslog_spurious_suppressed + 1ULL;
++		bsd_log_unlock();
++		return;
++	}
+ 	selwakeup(&oslogsoftc.sc_selp);
+ 	os_log_wakeup = true;
+ 	bsd_log_unlock();
+@@ -484,8 +519,9 @@
+ 		}
+ 		break;
+ 	case LOGFLUSHED:
+-		has_more = __firehose_merge_updates(*(firehose_push_reply_t *)(data));
++		(void)__firehose_merge_updates(*(firehose_push_reply_t *)(data));
+ 		bsd_log_lock_safe();
++		has_more = oslog_firehose_has_pending_locked();
+ 		os_log_wakeup = has_more;
+ 		if (os_log_wakeup) {
+ 			selwakeup(&oslogsoftc.sc_selp);

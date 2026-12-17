@@ -34,43 +34,68 @@ extern "C" {
 #define XRING_LPIS_CRG_RST2_W1S        0x00000020U
 #define XRING_LPIS_CRG_RST2_RO         0x00000028U
 
-#define XRING_LPIS_ACTRL_BASE          0xE1508000ULL
-#define XRING_LPIS_ACTRL_NS_LIMIT      0x00000800U
-#define XRING_LPIS_ACTRL_SH_DFX_DOT    0x00000080U
-#define XRING_LPIS_ACTRL_SH_DFX_DUMP   0x00000084U
-#define XRING_LPIS_ACTRL_SH_STATUS     0x00000088U
-#define XRING_LPIS_ACTRL_SH_AOC_ON     0x000007C4U
+#define XRING_LPIS_ACTRL_BASE             0xE1508000ULL
+#define XRING_LPIS_ACTRL_NS_LIMIT         0x00000800U
+#define XRING_LPIS_ACTRL_SH_DFX_DOT       0x00000080U
+#define XRING_LPIS_ACTRL_SH_DFX_SYS_STATUS 0x00000080U /* shub_boot_core.c:48 bit 29 ready */
+#define XRING_LPIS_ACTRL_SH_DFX_DUMP      0x00000084U
+#define XRING_LPIS_ACTRL_SH_STATUS        0x00000088U
+#define XRING_LPIS_ACTRL_SH_AOC_ON        0x000007C4U
 
-#define XRING_SH_FLAG_ALL_READY        0x00000001U
-#define XRING_SH_FLAG_RESET_POWER_DOWN 0x00000010U
+#define XRING_SH_SYS_STATUS_READY_BIT     29U
+#define XRING_SH_SYS_STATUS_READY_MASK    (1U << XRING_SH_SYS_STATUS_READY_BIT)
+#define XRING_SH_BOOT_APP_INIT_END        0x0000CB12U /* shub_boot_core.c:24 BOARD_APP_INIT_END */
+#define XRING_SH_SWITCH_ON                0x0000AB34U
+#define XRING_SH_RECOVERY_SHIFT           24U         /* sensorhub_dfx.h:51 */
+#define XRING_SH_BOOT_MSG_MASK            0x0000FFFFU /* sensorhub_dfx.h:52 */
+#define XRING_SH_FLAG_ALL_READY           0x00000001U
+#define XRING_SH_FLAG_RESET_POWER_DOWN    0x00000010U
+#define XRING_SH_AOC_ON_BMRW_STEP1        0x00020000U /* aoc_power_sync_reg_reset (shub_boot.ko) */
+#define XRING_SH_AOC_ON_BMRW_STEP2        0x00040000U
 
-#define XRING_LPIS_IPC_NS_BASE         0xE1509000ULL
-#define XRING_LPIS_IPC_NS_SIZE         0x00001000U
-#define XRING_PL320_PERIPHID           0x00041320U
-#define XRING_PL320_PERIPHID0_OFF      0x00000FE0U
-#define XRING_PL320_MBOX_COUNT         16U
-#define XRING_PL320_MBOX_STRIDE        0x00000040U
-#define XRING_PL320_DR_NEW_BASE        0x00000800U
-#define XRING_PL320_DR_NEW_WORDS       8U
+#define XRING_LPIS_IPC_NS_BASE            0xE1509000ULL
+#define XRING_LPIS_IPC_NS_SIZE            0x00001000U
+#define XRING_PERI_IPC0_NS_BASE           0xEC011000ULL
+#define XRING_PERI_IPC0_NS_SIZE           0x00001000U
+#define XRING_PL320_PERIPHID              0x00041320U
+#define XRING_PL320_PERIPHID0_OFF         0x00000FE0U
+#define XRING_PL320_MBOX_COUNT            24U         /* ipc_resource.h AO_NS: 7+10+4+2+1 = 24 */
+#define XRING_PL320_MBOX_STRIDE           0x00000040U
+#define XRING_PL320_MMIS_BASE             0x00000800U /* ipc_reg.h:47 IPCMMIS(irq)=irq*8+0x800 */
+#define XRING_PL320_MRIS_BASE             0x00000804U /* ipc_reg.h:48 IPCMRIS(irq)=irq*8+0x804 */
+#define XRING_PL320_CFG_STAT              0x00000900U /* ipc_reg.h:50 IPCM_CFG_STAT */
+#define XRING_PL320_DR_NEW_BASE           0x00000A00U /* ipc_reg.h:52 IPCMxDR_NEW(m,dr)=m*0x20+dr*4+0xA00 */
+#define XRING_PL320_DR_NEW_STRIDE         0x00000020U
+#define XRING_PL320_DR_RAW_WORDS          7U
+#define XRING_PL320_DR_NEW_WORDS          8U
+#define XRING_PL320_TOTAL_WORDS           (XRING_PL320_DR_RAW_WORDS + XRING_PL320_DR_NEW_WORDS)
 
-#define XRING_PL320_REG_SOURCE         0x00U
-#define XRING_PL320_REG_DSET           0x04U
-#define XRING_PL320_REG_DCLEAR         0x08U
-#define XRING_PL320_REG_DSTATUS        0x0CU
-#define XRING_PL320_REG_MODE           0x10U
-#define XRING_PL320_REG_MSET           0x14U
-#define XRING_PL320_REG_MCLEAR         0x18U
-#define XRING_PL320_REG_MSTATUS        0x1CU
-#define XRING_PL320_REG_SEND           0x20U
-#define XRING_PL320_REG_DR0            0x24U
+#define XRING_PL320_REG_SOURCE            0x00U
+#define XRING_PL320_REG_DSET              0x04U
+#define XRING_PL320_REG_DCLEAR            0x08U
+#define XRING_PL320_REG_DSTATUS           0x0CU
+#define XRING_PL320_REG_MODE              0x10U
+#define XRING_PL320_REG_MSET              0x14U
+#define XRING_PL320_REG_MCLEAR            0x18U
+#define XRING_PL320_REG_MSTATUS           0x1CU
+#define XRING_PL320_REG_SEND              0x20U
+#define XRING_PL320_REG_DR0               0x24U
 
-/* Verified O81A LPIS_IPC_NS Virtual Channels (running-fdt.dts:18725-18960) */
-#define XRING_SHUB_IPC_VC_DATA         0x40U /* tx_mbox=0, dst=7, rx_mbox=7, src=0 */
-#define XRING_SHUB_IPC_VC_DEFAULT      0x42U /* tx_mbox=0, dst=7, rx_mbox=9, src=2 */
+/* Verified O81A LPIS_IPC_NS & PERI_IPC0_NS Virtual Channels (running-fdt.dts:18754-18960) */
+#define XRING_SHUB_IPC_VC_DATA            0x40U /* LPIS_IPC_NS: tx=0, dst=7, rx=7, src=0, fast_ack=1, com=1 */
+#define XRING_SHUB_IPC_VC_DEFAULT         0x42U /* LPIS_IPC_NS: tx=0, dst=7, rx=9, src=2, fast_ack=0, com=1 */
+#define XRING_SHUB_IPC_VC_LPCTRL          0x04U /* PERI_IPC0_NS: tx=4, dst=18, rx=12, src=1 */
 
 /* Verified O81A SHUB DDR Layout (sensorhub_ddr_layout.h) */
 #define XRING_SHUB_SEC_DDR_BASE        0x43E80000ULL /* TZ-ONLY: NEVER TOUCH */
-#define XRING_SHUB_NS_DDR_LOG          0x45000000ULL /* 1 MiB */
+#define XRING_SHUB_NS_DDR_LOG          0x45000000ULL /* 1 MiB (0xFFFF0 ring + 16 B tail hdr) */
+#define XRING_SHUB_NS_DDR_LOG_SIZE     0x00100000U   /* 1 MiB */
+#define XRING_SHUB_LOG_RING_BYTES      0x000FFFF0U   /* 1,048,560 B circular ASCII log ring (shub_log_daemon) */
+#define XRING_SHUB_LOG_RD_PTR_ADDR     0x450FFFF0ULL /* sensorhub_dfx.h:41 SH_LOG_HEAD_WR_OFFSET */
+#define XRING_SHUB_LOG_HEAD_ADDR       0x450FFFF0ULL /* +0: u32 wr_ptr (NuttX), +4: u32 rd_ptr (AP) */
+#define XRING_SHUB_LOG_HDR_WR_OFF      0U
+#define XRING_SHUB_LOG_HDR_RD_OFF      4U
+#define XRING_SHUB_LOG_HDR_BYTES       8U
 #define XRING_SHUB_NS_DDR_DUMP         0x45100000ULL /* 2 MiB */
 #define XRING_SHUB_NS_DDR_DTS          0x45300000ULL /* 64 KiB */
 #define XRING_SHUB_NS_DDR_IPC_AP2SH    0x45310000ULL /* 192 KiB */
@@ -89,17 +114,41 @@ extern "C" {
 #define XRING_SC96231_I2C_ADDR         0x38U /* Focus Pen wireless dock charger */
 #define XRING_CS40L26_DISABLED_ADDR    0x43U /* status="disable" on O81A: NEVER PROBE */
 
-/* Verified PMIC NS SPMI (< 0x2000) vs Secure (>= 0x2000) */
+/* Verified PMIC NS SPMI (< 0x2000) vs Secure (>= 0x2000) + SPMI Ch1 Controller */
+#define XRING_SPMI_BASE                0xE0001000ULL
+#define XRING_SPMI_SIZE                0x00002000U
+#define XRING_SPMI_CH1_DATA0           0x01A0U /* BURST1_DATA0 (RDATA0 & WDATA0) */
+#define XRING_SPMI_CH1_CMD             0x01B0U /* BURST1_ENTRY (CMD & STATUS) */
+#define XRING_SPMI_CMD_EN              (1U << 31)
+#define XRING_SPMI_TRANS_FAIL          (1U << 30)
+#define XRING_SPMI_TRANS_DONE          (1U << 29)
+#define XRING_SPMI_SLAVEID_SHIFT       24U
+#define XRING_SPMI_SLAVEADDR_SHIFT     8U
+#define XRING_SPMI_OPC_EXT_WRITEL      0x30U
+#define XRING_SPMI_OPC_EXT_READL       0x38U
+#define XRING_PMIC_MAIN_USID           0x0FU
+
 #define XRING_PMIC_NS_LIMIT            0x2000U
+#define XRING_PMIC_PWR_SW_EN_BIT       0x01U /* SW_*_PWR_EN write enable */
+#define XRING_PMIC_PWR_VR_EN_BIT       0x80U /* VR_*_EN hardware readback */
 #define XRING_PMIC_RTC_TIME_0_REG      0x0228U
 #define XRING_PMIC_RTC_RELOAD_EN_REG   0x0230U
 #define XRING_PMIC_RTC_CNT_EN_REG      0x0244U
 #define XRING_PMIC_AUXADC_START_REG    0x0400U
 #define XRING_PMIC_AUXADC_DATAL_REG    0x0403U
 #define XRING_PMIC_AUXADC_DONE_REG     0x040BU
-#define XRING_PMIC_LLDO3_PWR_REG       0x0A00U
-#define XRING_PMIC_MLDO4_PWR_REG       0x0A10U
-#define XRING_PMIC_HLDO6_PWR_REG       0x0A34U
+#define XRING_PMIC_LLDO3_PWR_REG       0x0A00U /* XR_REGL_UNSEC: 1.20 V (power-id 0x12) */
+#define XRING_PMIC_LLDO3_VSET_REG      0x0A03U
+#define XRING_PMIC_LLDO3_VSET_MASK     0x7FU
+#define XRING_PMIC_LLDO3_VSET_1V2      0x46U   /* (1200 - 540)/10 + 4 = 70 */
+#define XRING_PMIC_MLDO4_PWR_REG       0x0A10U /* XR_REGL_UNSEC: 1.80 V (power-id 0x18) */
+#define XRING_PMIC_MLDO4_VSET_REG      0x0A13U
+#define XRING_PMIC_MLDO4_VSET_MASK     0x1FU
+#define XRING_PMIC_MLDO4_VSET_1V8      0x0FU   /* (1800 - 1650)/10 = 15 */
+#define XRING_PMIC_HLDO6_PWR_REG       0x0A34U /* XR_REGL_UNSEC: 3.30 V (power-id 0x22) */
+#define XRING_PMIC_HLDO6_VSET_REG      0x0A37U
+#define XRING_PMIC_HLDO6_VSET_MASK     0x1FU
+#define XRING_PMIC_HLDO6_VSET_3V3      0x18U   /* (3300 - 2700)/25 = 24 */
 #define XRING_PMIC_MLDO5_FORBIDDEN_REG 0x246BU /* SECURE: HARD RED LINE */
 
 /* O81A Board Mounting Orientations (running-fdt.dts:21614,21644)
@@ -107,18 +156,37 @@ extern "C" {
 #define XRING_O81A_AMG1_ORIENTATION    { 2U, 4U, 5U } /* (-X, -Y, +Z), det=+1 */
 #define XRING_O81A_MAG1_ORIENTATION    { 1U, 3U, 5U } /* (+X, +Y, +Z), det=+1 */
 
-/* SHUB IPC Tags & Commands (exact values from platform/O1/ipc_tags_sh_ap.h & ipc_cmds_sh_ap.h) */
+/* SHUB IPC Tags & Commands (platform/O1/ipc_{tags,cmds}_sh_ap.h + A17 shub_boot.ko) */
 #define XRING_SH_TAG_PM_AP_SR          1U
 #define XRING_SH_TAG_DFX               2U
+#define XRING_SH_TAG_WKUP_SH_TEST      4U
 #define XRING_SH_TAG_SENSOR_FRAMEWORK  5U
 #define XRING_SH_TAG_REGULATOR         6U
 #define XRING_SH_TAG_TIME_SYNC         8U
 #define XRING_SH_TAG_HALL              12U
+#define XRING_SH_TAG_PM_SCREEN_EVENT   18U
+#define XRING_SH_TAG_SENSOR_PROBE      0x13U /* 19: A17 shub_sensor.ko dl_ipc_recv_cb (14 B probe bitmap) */
+#define XRING_SH_TAG_A17_BOOT_PROBE    0x17U /* 23: Android 17 shub_boot.ko shub_boot_probe */
 
+#define XRING_SH_CMD_PM_AP_SR_ON       1U
+#define XRING_SH_CMD_PM_AP_SR_OFF      2U
+#define XRING_SH_CMD_PM_SCREEN_ON      3U
+#define XRING_SH_CMD_PM_SCREEN_OFF     4U
+#define XRING_SH_CMD_DFX_RECOVERY      1U
+#define XRING_SH_CMD_DFX_LOGSAVE       2U
+#define XRING_SH_CMD_DFX_LOGFLUSH      3U    /* ipc_cmds_sh_ap.h:25 flush NuttX SRAM logs to 0x45000000 */
+#define XRING_SH_CMD_WKUP_SH_TEST      2U
 #define XRING_SH_CMD_BOOT_STATE        1U
+#define XRING_SH_CMD_TIME_UPDATE       1U
 #define XRING_SH_CMD_HALL_EVENT        1U
 #define XRING_SH_CMD_REGULATOR_REQ     1U
 #define XRING_SH_CMD_REGULATOR_ACK     2U
+#define XRING_SH_CMD_A17_BOOT_PROBE    0x05U /* Android 17 shub_boot.ko VC 0x42 trigger */
+
+/* LPCTRL IPC Tags & Commands (platform/O1/ipc_tags_lpctrl_ap.h & ipc_cmds_lpctrl_ap.h) */
+#define XRING_LP_TAG_SH_RST            1U
+#define XRING_LP_CMD_SH_RST            1U
+#define XRING_LP_CMD_SH_LOG            2U
 
 /* Exact ipc_protocol.h & ipc_protocol_sh.h wire constants */
 #define XRING_IPC_PKT_TYPE_SHORT       0U
@@ -196,8 +264,18 @@ static inline bool xring_sensor_dev_mmio_is_ns_safe(uint64_t phys_addr, uint32_t
         return true;
     }
     if (xring_sensor_range_within(phys_addr, size,
+                                  XRING_PERI_IPC0_NS_BASE,
+                                  XRING_PERI_IPC0_NS_BASE + XRING_PERI_IPC0_NS_SIZE)) {
+        return true;
+    }
+    if (xring_sensor_range_within(phys_addr, size,
                                   XRING_FIRQ_BASE,
                                   XRING_FIRQ_BASE + XRING_FIRQ_SIZE)) {
+        return true;
+    }
+    if (xring_sensor_range_within(phys_addr, size,
+                                  XRING_SPMI_BASE,
+                                  XRING_SPMI_BASE + XRING_SPMI_SIZE)) {
         return true;
     }
     if (xring_sensor_range_within(phys_addr, size,
@@ -246,7 +324,8 @@ static inline uint32_t xring_pl320_dr_new_offset(uint8_t mbox, uint8_t word_idx)
     if (mbox >= XRING_PL320_MBOX_COUNT || word_idx >= XRING_PL320_DR_NEW_WORDS) {
         return UINT32_MAX;
     }
-    return XRING_PL320_DR_NEW_BASE + ((uint32_t)mbox * XRING_PL320_MBOX_STRIDE) +
+    /* Exact ipc_reg.h:52: IPCMxDR_NEW(m, dr) = ((m) * 0x20) + ((dr) * 4) + 0x0a00 */
+    return XRING_PL320_DR_NEW_BASE + ((uint32_t)mbox * XRING_PL320_DR_NEW_STRIDE) +
            ((uint32_t)word_idx * 4U);
 }
 
@@ -648,9 +727,11 @@ static inline xring_sensor_orientation_t xring_orientation_fsm_update(
 
     xring_sensor_orientation_t candidate = XRING_ORIENT_UNKNOWN;
 
-    /* 2. Flat zone (|az| >= 0.866 * |a|, i.e. within ~30 deg of horizontal) */
+    /* 2. Flat zone (|az| >= 0.866 * |a|, i.e. within ~30 deg of horizontal)
+     *    Apple CoreMotion right-handed frame (+Z out of screen):
+     *    lying flat FaceUp feels gravity along -Z (az_mg <= 0). */
     if ((uint64_t)(uint32_t)abz * 1000ULL >= (uint64_t)mag * 866ULL) {
-        candidate = (az_mg >= 0) ? XRING_ORIENT_FACE_UP : XRING_ORIENT_FACE_DOWN;
+        candidate = (az_mg <= 0) ? XRING_ORIENT_FACE_UP : XRING_ORIENT_FACE_DOWN;
     } else if ((uint64_t)(uint32_t)abz * 1000ULL <= (uint64_t)mag * 766ULL) {
         /* 3. Upright 4-way classification with 10-deg hysteresis around 45-deg diagonals:
          *    dominant axis must exceed secondary by factor >= 1.42 (~55 deg vs 35 deg) */
@@ -994,6 +1075,12 @@ typedef struct {
     uint32_t imu_reports;
     uint32_t als_reports;
     uint32_t stylus_reports;
+    /* Stage 2 SHUB live telemetry (append-only, backward-compatible) */
+    uint32_t shub_mode;
+    uint32_t shub_state;
+    uint32_t shub_tx;
+    uint32_t shub_rx;
+    uint32_t pmic_rails;
 } xring_sensors_diag_snapshot_t;
 
 static inline void xring_fmt_append_str(char *buf, size_t cap, size_t *pos, const char *s)
@@ -1093,7 +1180,16 @@ static inline size_t xring_sensors_format_diag_line(char *out, size_t cap,
     xring_fmt_append_u32(out, cap, &pos, s->als_reports);
     xring_fmt_append_str(out, cap, &pos, ",");
     xring_fmt_append_u32(out, cap, &pos, s->stylus_reports);
-    xring_fmt_append_str(out, cap, &pos, ")");
+    xring_fmt_append_str(out, cap, &pos, ") sh=");
+    xring_fmt_append_u32(out, cap, &pos, s->shub_mode);
+    xring_fmt_append_str(out, cap, &pos, "/");
+    xring_fmt_append_u32(out, cap, &pos, s->shub_state);
+    xring_fmt_append_str(out, cap, &pos, " ipc=(");
+    xring_fmt_append_u32(out, cap, &pos, s->shub_tx);
+    xring_fmt_append_str(out, cap, &pos, ",");
+    xring_fmt_append_u32(out, cap, &pos, s->shub_rx);
+    xring_fmt_append_str(out, cap, &pos, ") pmic=");
+    xring_fmt_append_hex32(out, cap, &pos, s->pmic_rails);
     return pos;
 }
 
@@ -1106,8 +1202,9 @@ static inline int xring_sensors_core_selftest(uint32_t *passed_out)
     uint32_t pass = 0U;
 
     /* 1. NS MMIO fences allow verified windows */
-    if (xring_sensor_mmio_is_ns_safe(XRING_LPIS_ACTRL_BASE + XRING_LPIS_ACTRL_SH_STATUS, 4U) &&
+    if (xring_sensor_mmio_is_ns_safe(XRING_LPIS_ACTRL_BASE + XRING_LPIS_ACTRL_SH_DFX_SYS_STATUS, 4U) &&
         xring_sensor_mmio_is_ns_safe(XRING_LPIS_IPC_NS_BASE + XRING_PL320_PERIPHID0_OFF, 16U) &&
+        xring_sensor_mmio_is_ns_safe(XRING_PERI_IPC0_NS_BASE + XRING_PL320_PERIPHID0_OFF, 16U) &&
         xring_sensor_mmio_is_ns_safe(XRING_SHUB_NS_DDR_IPC_AP2SH, 64U)) {
         pass++;
     }
@@ -1124,10 +1221,13 @@ static inline int xring_sensors_core_selftest(uint32_t *passed_out)
         !xring_sensor_i2c4_addr_is_allowed(XRING_CS40L26_DISABLED_ADDR)) {
         pass++;
     }
-    /* 4. PL320 register offset math */
+    /* 4. PL320 register offset math (24 mailboxes, DR_NEW at 0x0A00 stride 0x20) */
     if (xring_pl320_mbox_reg_offset(7U, XRING_PL320_REG_SOURCE) == 0x1C0U &&
-        xring_pl320_dr_new_offset(0U, 0U) == 0x800U &&
-        xring_pl320_mbox_reg_offset(16U, 0U) == UINT32_MAX) {
+        xring_pl320_mbox_reg_offset(23U, XRING_PL320_REG_SOURCE) == 0x5C0U &&
+        xring_pl320_dr_new_offset(0U, 0U) == 0x0A00U &&
+        xring_pl320_dr_new_offset(7U, 7U) == 0x0AFCU &&
+        xring_pl320_mbox_reg_offset(24U, 0U) == UINT32_MAX &&
+        xring_pl320_dr_new_offset(24U, 0U) == UINT32_MAX) {
         pass++;
     }
     /* 5. PL320 IPC packet roundtrip (exact ipc_protocol.h wire layout) */
@@ -1217,15 +1317,18 @@ static inline int xring_sensors_core_selftest(uint32_t *passed_out)
             pass++;
         }
     }
-    /* 11. Orientation FSM landscape + face-up preserves last_upright */
+    /* 11. Orientation FSM landscape + CoreMotion face-up (az<=0) preserves last_upright */
     {
         xring_orientation_fsm_t fsm;
         xring_orientation_fsm_init(&fsm, 2U);
         (void)xring_orientation_fsm_update(&fsm, -990, 0, 0);
         (void)xring_orientation_fsm_update(&fsm, -990, 0, 0);
+        (void)xring_orientation_fsm_update(&fsm, 0, 0, -1000);
+        xring_sensor_orientation_t o = xring_orientation_fsm_update(&fsm, 0, 0, -1000);
         (void)xring_orientation_fsm_update(&fsm, 0, 0, 1000);
-        xring_sensor_orientation_t o = xring_orientation_fsm_update(&fsm, 0, 0, 1000);
-        if (o == XRING_ORIENT_FACE_UP && fsm.last_upright == XRING_ORIENT_LANDSCAPE_LEFT) {
+        xring_sensor_orientation_t o2 = xring_orientation_fsm_update(&fsm, 0, 0, 1000);
+        if (o == XRING_ORIENT_FACE_UP && o2 == XRING_ORIENT_FACE_DOWN &&
+            fsm.last_upright == XRING_ORIENT_LANDSCAPE_LEFT) {
             pass++;
         }
     }
@@ -1278,7 +1381,8 @@ static inline int xring_sensors_core_selftest(uint32_t *passed_out)
     {
         xring_sensors_diag_snapshot_t snap = {
             1U, 0U, 1U, 1U, 1U, XRING_PL320_PERIPHID, XRING_ORIENT_PORTRAIT,
-            0, -1000, 0, 150U, (150 << 16), 0U, 3U, 2U, 1U
+            0, -1000, 0, 150U, (150 << 16), 0U, 3U, 2U, 1U,
+            1U, 6U, 4U, 8U, 0x07U
         };
         char buf[256];
         size_t n = xring_sensors_format_diag_line(buf, sizeof(buf), &snap);

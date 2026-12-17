@@ -3,3 +3,9 @@
 02-xring-o1-max-cpus-10.patch
 03-xring-o1-thread-policy-rt-fix.patch
 04-xring-o1-timebase-24mhz.patch
+05-xring-o1-pmap-wc-and-sh-inner.patch
+06-xring-o1-bcm2837-perf.patch
+07-xring-o1-sched-x925.patch
+08-xring-o1-subr-log-oslog-race.patch
+09-xring-o1-cryptex-vfs-shared-region.patch
+10-xring-o1-hvg-sysctl-bt.patch

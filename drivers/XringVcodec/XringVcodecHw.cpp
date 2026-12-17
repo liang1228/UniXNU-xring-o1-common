@@ -26,9 +26,20 @@
 
 #include "XringMediaSmmuCore.h"
 #include "XringVcodecCore.h"
+#include "XringVdecH264IdrCore.h"
+#include "XringD5500AbiCore.h"
+#include "XringVdecH264Core.h"
+#include "XringVdecHevcCore.h"
+#include "XringHevcTestVectors.h"
 
 extern "C" {
 void kprintf(const char *fmt, ...);
+int snprintf(char *buf, size_t size, const char *fmt, ...);
+extern void __attribute__((weak)) xring_vcodec_d5500_boot_hook(uint32_t arg_enable, uint32_t is_qemu);
+extern void __attribute__((weak)) xring_vcodec_d5500_get_stats(
+    uint32_t *out_enabled, uint32_t *out_published,
+    uint32_t *out_sessions, uint32_t *out_frames_ok,
+    uint32_t *out_frames_err, int32_t *out_last_err);
 }
 
 /* ============================================================================
@@ -55,6 +66,13 @@ void xring_vcodec_get_hw_stats(uint32_t *out_mode,
                                uint32_t *out_jobs_submitted,
                                uint32_t *out_jobs_done,
                                uint32_t *out_smc_blocked);
+int xring_vcodec_d5500_hw_acquire(uint32_t *out_vcd_id, uint32_t *out_vcd_bld);
+int xring_vcodec_d5500_hw_exec_vcmd(uint64_t cmd_pa, uint32_t cmd_bytes,
+                                    uint64_t status_pa, uint32_t *status_va,
+                                    uint32_t *out_sw1, uint32_t *out_irq,
+                                    uint32_t *out_cycles, uint32_t *out_dt_us);
+int xring_vcodec_d5500_hw_release(void);
+uint32_t xring_vcodec_is_qemu(void);
 }
 
 namespace {
@@ -95,6 +113,39 @@ static uint32_t gLastM2ClkSt5 = 0u;
 static uint32_t gLastVcdId = 0u;
 static uint32_t gLastVcdBuildId = 0u;
 static uint32_t gLastVdecDmaMode = 0u; /* 0=none, 1=stage1, 2=bypass */
+static bool gS2a1Ran = false;
+static bool gS2a1Pass = false;
+static bool gS2a1CrcMatch = false;
+static uint32_t gS2a1DecSwreg1 = 0u;
+static uint32_t gS2a1YCrc32 = 0u;
+static uint32_t gS2a1UvCrc32 = 0u;
+static uint32_t gS2a1Nv12Crc32 = 0u;
+static uint32_t gS2a1DtUs = 0u;
+static int32_t gS2a1Err = 0;
+static bool gS2bRan = false;
+static uint8_t gS2bMode = 0u;
+static bool gS2bPass = false;
+static bool gS2bCrcMatch = false;
+static uint32_t gS2bDecSwreg1 = 0u;
+static uint32_t gS2bYCrc32 = 0u;
+static uint32_t gS2bUvCrc32 = 0u;
+static uint32_t gS2bFullCrc32 = 0u;
+static uint32_t gS2bDtUs = 0u;
+static int32_t gS2bErr = 0;
+
+static inline uint64_t arm64ReadCntpct(void)
+{
+    uint64_t v = 0ULL;
+    __asm__ volatile("isb; mrs %0, cntpct_el0" : "=r"(v));
+    return v;
+}
+
+static inline uint64_t arm64ReadCntfrq(void)
+{
+    uint64_t v = 0ULL;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(v));
+    return v;
+}
 
 constexpr uint32_t kMedia2SmmuMapSize = static_cast<uint32_t>(XRING_MSMMU_MEDIA2_SIZE);
 constexpr uint32_t kMedia1SmmuMapSize = static_cast<uint32_t>(XRING_MSMMU_MEDIA1_SIZE);
@@ -292,20 +343,13 @@ static int kernelDmaAlloc16k(void *ctx, uint64_t **outVa, uint64_t *outPa)
                         static_cast<IOOptionBits>(kIOMemoryMapperNone) |
                         static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous) |
                         static_cast<IOOptionBits>(kIOMapWriteCombineCache);
-    /* Prefer < 8 GiB physical window (Bank 0 / lower Bank 1, matching live working
-     * DPU/MT6639 DMA ranges < 0x2_0000_0000); fall back to < 40-bit OAS only if exhausted. */
+    /* Allocate directly within <40-bit SMMU OAS to avoid vm_page_find_contiguous / zone_gc
+     * stalls on fragmented low physical memory (all XRING O1 VDEC/VENC/SMMU DMA is 40-bit). */
     IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
         kernel_task,
         opts,
         XRING_MSMMU_PAGE_SIZE_16K,
-        ((1ULL << 33) - 1ULL) & ~0x3FFFULL);
-    if (!md) {
-        md = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-            kernel_task,
-            opts,
-            XRING_MSMMU_PAGE_SIZE_16K,
-            ((1ULL << 40) - 1ULL) & ~0x3FFFULL);
-    }
+        ((1ULL << 40) - 1ULL) & ~0x3FFFULL);
     if (!md) {
         return -2;
     }
@@ -1125,6 +1169,10 @@ struct LiveVdecHwState {
     struct XringVcodecVdecPmFsm pmFsm;
     bool tcuWasAlreadyOn;
     bool smmuHwEnabled;
+    uint32_t lastTbu0Cg;
+    uint32_t lastTbu0Pd;
+    uint32_t lastTcuCg;
+    uint32_t lastTcuPd;
     KernelDma16kPool dmaPool;
     uint64_t *metaVa;
     uint64_t metaPa;
@@ -1211,15 +1259,23 @@ static int liveVdecTcuCtrl(void *ctx, bool enable)
         uint32_t pd = liveVdecTcuRd32(ctx, XRING_MSMMU_TCU_QCH_PD_STATE);
         hw->tcuWasAlreadyOn = ((pd & XRING_MSMMU_QACCEPTN_PD) != 0u);
         if (hw->tcuWasAlreadyOn) return 0;
-        return xring_msmmu_qch_power_ctrl(liveVdecTcuRd32, liveVdecTcuWr32, ctx, false, true, 10000u);
+        return xring_msmmu_qch_power_ctrl_ex(liveVdecTcuRd32, liveVdecTcuWr32, ctx, false, true,
+                                             1000u, liveVdecUdelay, ctx,
+                                             &hw->lastTcuCg, &hw->lastTcuPd);
     }
     if (hw->tcuWasAlreadyOn) return 0;
-    return xring_msmmu_qch_power_ctrl(liveVdecTcuRd32, liveVdecTcuWr32, ctx, false, false, 10000u);
+    return xring_msmmu_qch_power_ctrl_ex(liveVdecTcuRd32, liveVdecTcuWr32, ctx, false, false,
+                                         1000u, liveVdecUdelay, ctx,
+                                         &hw->lastTcuCg, &hw->lastTcuPd);
 }
 
 static int liveVdecTbu0Ctrl(void *ctx, bool enable, uint32_t sid, uint32_t ssid, uint32_t ssidv)
 {
-    int rc = xring_msmmu_qch_power_ctrl(liveVdecTbu0Rd32, liveVdecTbu0Wr32, ctx, true, enable, 10000u);
+    auto *hw = reinterpret_cast<LiveVdecHwState *>(ctx);
+    uint32_t *cgOut = hw ? &hw->lastTbu0Cg : nullptr;
+    uint32_t *pdOut = hw ? &hw->lastTbu0Pd : nullptr;
+    int rc = xring_msmmu_qch_power_ctrl_ex(liveVdecTbu0Rd32, liveVdecTbu0Wr32, ctx, true, enable,
+                                           1000u, liveVdecUdelay, ctx, cgOut, pdOut);
     if (rc == 0 && enable) {
         xring_msmmu_program_sid_ports(liveVdecSmmuIdWr32, ctx, XRING_MSMMU_MEDIA1_VDEC, sid, ssid, ssidv);
     }
@@ -1304,10 +1360,10 @@ static void fillLiveVdecPmOps(struct XringVcodecVdecPmOps *ops)
 
 static void resetLiveVdecVcmd(LiveVdecHwState *hw)
 {
-    /* Exact hantro_vcmd.c vcmd_reset_asic() sequence: stop START_TRIGGER first,
-     * assert RESET_CORE (bit 2), and poll for self-clear. */
+    /* Exact Android xring_vdec.ko vcmd_reset_asic@0x4e98 sequence:
+     * INT_CTL=0, CONTROL=RESET_CORE(0x4) + poll self-clear, W1C INT_STATUS,
+     * EXE_CNT=0, EXT_INT_GATE=0x0000FFFF. NEVER zero 0x70..0x74 (VCARB regs)! */
     winWr32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_INT_CTL, 0x0u);
-    winWr32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_CONTROL, 0x0u);
     winWr32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_CONTROL, 0x4u);
     for (uint32_t i = 0u; i < 100u; ++i) {
         if ((winRd32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_CONTROL) & 0x4u) == 0u) {
@@ -1320,10 +1376,27 @@ static void resetLiveVdecVcmd(LiveVdecHwState *hw)
         winWr32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_INT_STATUS, st);
     }
     winWr32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_EXE_CNT, 0x0u);
-    for (uint32_t off = XRING_VCODEC_VCMD_REG_CONTROL; off <= 0x74u; off += 4u) {
-        winWr32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + off, 0x0u);
-    }
     winWr32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_EXT_INT_GATE, 0x0000FFFFu);
+}
+
+static int abortLiveVdecVcmd(LiveVdecHwState *hw)
+{
+    /* Exact Android xring_vdec.ko watchdog_stop_vcmd@0x1a6cc + wait@0xf1a8:
+     * if WORK_STATE[2:0] != 0, write CONTROL=0x8 (ABORT_MODE=1, START_TRIGGER=0)
+     * and poll WORK_STATE[2:0] == 0 up to 10 ms. NEVER write RESET_ALL (0x2)! */
+    if (!hw || !hw->vdec0.va) return -1;
+    uint32_t ws = winRd32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_WORK_STATE);
+    if ((ws & 0x7u) == 0u) {
+        return 0;
+    }
+    winWr32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_CONTROL, 0x8u);
+    for (uint32_t i = 0u; i < 1000u; ++i) {
+        if ((winRd32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_WORK_STATE) & 0x7u) == 0u) {
+            return 0;
+        }
+        IODelay(10u);
+    }
+    return -1;
 }
 
 static bool executeLiveVdecVcmdProbe(LiveVdecHwState *hw,
@@ -1500,18 +1573,22 @@ static int runLiveMode4VdecProbeLocked(void)
     gLastSmmuGerr = gerr;
 
     int offRc = xring_vcodec_vdec_pm_power_off(&hw->pmFsm);
+    uint32_t offStage = hw->pmFsm.fail_stage;
+    uint32_t tbu0Cg = hw->lastTbu0Cg, tbu0Pd = hw->lastTbu0Pd;
+    uint32_t tcuCg  = hw->lastTcuCg,  tcuPd  = hw->lastTcuPd;
     unmapLiveVdecWindows(hw);
     IOFreeData(hw, sizeof(LiveVdecHwState));
 
     bool ok = (xring_msmmu_validate_caps(&caps, XRING_MSMMU_MEDIA1_VDEC) == XRING_MSMMU_OK) &&
               vcmdInfo.valid && vcdInfo.valid && (offRc == 0);
     if (!ok) {
-        gLastFailStage = 48u;
+        gLastFailStage = (offRc != 0 && offStage != 0u) ? offStage : 48u;
         gLastFailRc = (offRc != 0) ? offRc : -7;
     }
 
-    kprintf("[XRING_VCODEC] mode4(vdec) %s vcmd=0x%08x(dt=0x%08x,st=0x%x) vcd=0x%08x bld=0x%08x axife=0x%08x off=%d\n",
-            ok ? "PASS" : "FAIL", vcmdId, vcmdDt, vcmdSt, vcdId, bld309, axife0, offRc);
+    kprintf("[XRING_VCODEC] mode4(vdec) %s vcmd=0x%08x(dt=0x%08x,st=0x%x) vcd=0x%08x bld=0x%08x axife=0x%08x off=%d(stg=%u tbu0=0x%x/0x%x tcu=0x%x/0x%x)\n",
+            ok ? "PASS" : "FAIL", vcmdId, vcmdDt, vcmdSt, vcdId, bld309, axife0,
+            offRc, offStage, tbu0Cg, tbu0Pd, tcuCg, tcuPd);
     kprintf("[XRING_VCODEC] vdec fuses cfg23=0x%08x syn50=0x%08x syn54=0x%08x syn56=0x%08x pp60=0x%08x pp260=0x%08x\n",
             cfg23, syn50, syn54, syn56, pp60, pp260);
     kprintf("[XRING_VCODEC] m1smmu idr0=0x%08x idr5=0x%08x cr0=0x%x gbpa=0x%08x gerr=0x%x crg(sw0=0x%x div2=0x%x gt2=0x%x rst0=0x%x)\n",
@@ -1760,8 +1837,11 @@ static int runLiveMode5VdecVcmdDmaLocked(void)
     }
 
     /* vdec_pm_power_off() flushes AXIFE, powers off vdec_core, unlinks TBU0,
-     * disables media1_smmu via smmu_hw_cfg(false), then unlinks TCU. */
+     * disables media1_smmu via smmu_hw_cfg(false), unlinks TCU, then gates clocks. */
     int offRc = xring_vcodec_vdec_pm_power_off(&hw->pmFsm);
+    uint32_t offStage = hw->pmFsm.fail_stage;
+    uint32_t tbu0Cg = hw->lastTbu0Cg, tbu0Pd = hw->lastTbu0Pd;
+    uint32_t tcuCg  = hw->lastTcuCg,  tcuPd  = hw->lastTcuPd;
     kernelDmaReleaseAll(&hw->dmaPool);
     unmapLiveVdecWindows(hw);
     IOFreeData(hw, sizeof(LiveVdecHwState));
@@ -1771,13 +1851,700 @@ static int runLiveMode5VdecVcmdDmaLocked(void)
         gLastFailStage = 58u;
         gLastFailRc = -8;
     } else if (offRc != 0) {
-        gLastFailStage = 59u;
+        gLastFailStage = (offStage != 0u) ? offStage : 59u;
         gLastFailRc = offRc;
     }
-    kprintf("[XRING_VCODEC] mode5(vdec) %s dma_mode=%u vcmd=0x%08x vcd=0x%08x bld=0x%08x off=%d smcC00=%u\n",
+    kprintf("[XRING_VCODEC] mode5(vdec) %s dma_mode=%u vcmd=0x%08x vcd=0x%08x bld=0x%08x off=%d(stg=%u tbu0=0x%x/0x%x tcu=0x%x/0x%x) smcC00=%u\n",
             (dmaOk && offRc == 0) ? "PASS" : "FAIL",
-            gLastVdecDmaMode, vcmdId, vcdId, bld309, offRc, gSmcC00Blocked);
+            gLastVdecDmaMode, vcmdId, vcdId, bld309, offRc, offStage,
+            tbu0Cg, tbu0Pd, tcuCg, tcuPd, gSmcC00Blocked);
     return (dmaOk && offRc == 0) ? 0 : -8;
+}
+
+/* ============================================================================
+ * Live-Silicon Mode 6 (Slice 2A-1): First Real VC9000D H.264 IDR Hardware Decode
+ * Decodes deterministic 64x64 Baseline CAVLC IDR frame via H264HIGH10 (0x0F) +
+ * PPU0 raster NV12 (420v) over media1_smmu Global Bypass + coherent DMA, then
+ * verifies VC9000D swreg[1] DEC_RDY_INT and golden Y/UV/NV12 IEEE CRC-32.
+ * ============================================================================ */
+
+static int runLiveMode6VdecH264IdrLocked(void)
+{
+    gLastFailStage = 0u;
+    gLastFailRc = 0;
+    gLastVdecDmaMode = 0u;
+    gHwDmaLoopbackOk = false;
+    gS2a1Ran = true;
+    gS2a1Pass = false;
+    gS2a1CrcMatch = false;
+    gS2a1DecSwreg1 = 0u;
+    gS2a1YCrc32 = 0u;
+    gS2a1UvCrc32 = 0u;
+    gS2a1Nv12Crc32 = 0u;
+    gS2a1DtUs = 0u;
+    gS2a1Err = 0;
+
+    auto *hw = reinterpret_cast<LiveVdecHwState *>(IOMallocZeroData(sizeof(LiveVdecHwState)));
+    auto *swregs = reinterpret_cast<uint32_t *>(IOMallocZeroData(sizeof(uint32_t) * XRING_VC9000D_SWREG_COUNT));
+    if (!hw || !swregs) {
+        gLastFailStage = 70u;
+        gLastFailRc = -1;
+        gS2a1Err = -1;
+        if (swregs) IOFreeData(swregs, sizeof(uint32_t) * XRING_VC9000D_SWREG_COUNT);
+        if (hw) IOFreeData(hw, sizeof(LiveVdecHwState));
+        return -1;
+    }
+    if (!mapLiveVdecWindows(hw)) {
+        gLastFailStage = 70u;
+        gLastFailRc = -2;
+        gS2a1Err = -2;
+        unmapLiveVdecWindows(hw);
+        IOFreeData(swregs, sizeof(uint32_t) * XRING_VC9000D_SWREG_COUNT);
+        IOFreeData(hw, sizeof(LiveVdecHwState));
+        return -2;
+    }
+
+    uint64_t *cmdPageVa = nullptr, *dpbPageVa = nullptr, *ppuPageVa = nullptr;
+    uint64_t cmdPagePa = 0ULL, dpbPagePa = 0ULL, ppuPagePa = 0ULL;
+    if (kernelDmaAlloc16k(&hw->dmaPool, &cmdPageVa, &cmdPagePa) != 0 ||
+        kernelDmaAlloc16k(&hw->dmaPool, &dpbPageVa, &dpbPagePa) != 0 ||
+        kernelDmaAlloc16k(&hw->dmaPool, &ppuPageVa, &ppuPagePa) != 0) {
+        gLastFailStage = 71u;
+        gLastFailRc = -3;
+        gS2a1Err = -3;
+        kernelDmaReleaseAll(&hw->dmaPool);
+        unmapLiveVdecWindows(hw);
+        IOFreeData(swregs, sizeof(uint32_t) * XRING_VC9000D_SWREG_COUNT);
+        IOFreeData(hw, sizeof(LiveVdecHwState));
+        return -3;
+    }
+
+    struct XringVcodecVdecPmOps pmOps;
+    fillLiveVdecPmOps(&pmOps);
+    int rc = xring_vcodec_vdec_pm_init(&hw->pmFsm, &pmOps, hw, true);
+    if (rc == 0) {
+        rc = xring_vcodec_vdec_pm_power_on(&hw->pmFsm);
+    }
+    if (rc != 0) {
+        gLastFailStage = hw->pmFsm.fail_stage ? hw->pmFsm.fail_stage : 72u;
+        gLastFailRc = rc;
+        gS2a1Err = rc;
+        kprintf("[XRING_VCODEC] mode6(s2a1) FAIL stg=%u(pm_on) rc=%d\n", gLastFailStage, rc);
+        kernelDmaReleaseAll(&hw->dmaPool);
+        unmapLiveVdecWindows(hw);
+        IOFreeData(swregs, sizeof(uint32_t) * XRING_VC9000D_SWREG_COUNT);
+        IOFreeData(hw, sizeof(LiveVdecHwState));
+        return rc;
+    }
+
+    uint32_t idr0   = liveVdecSmmuRd32(hw, XRING_MSMMU_REG_IDR0);
+    uint32_t idr1   = liveVdecSmmuRd32(hw, XRING_MSMMU_REG_IDR1);
+    uint32_t idr3   = liveVdecSmmuRd32(hw, XRING_MSMMU_REG_IDR3);
+    uint32_t idr5   = liveVdecSmmuRd32(hw, XRING_MSMMU_REG_IDR5);
+    uint32_t vcmdId = winRd32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_HW_ID);
+    uint32_t vcdId  = winRd32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_MAIN + XRING_VCODEC_VCD_REG_HW_ID);
+    uint32_t syn50  = winRd32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_MAIN + XRING_VCODEC_VCD_SWREG_SYNTH_CFG * 4u);
+    uint32_t bld309 = winRd32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_MAIN + XRING_VCODEC_VCD_SWREG_BUILD_ID * 4u);
+
+    struct XringMsmmuCaps caps;
+    struct XringVcodecVcmdIdInfo vcmdInfo;
+    struct XringVcodecVcdHwIdInfo vcdInfo;
+    (void)xring_msmmu_decode_caps(idr0, idr1, idr3, idr5, &caps);
+    (void)xring_vcodec_decode_vcmd_hw_id(vcmdId, &vcmdInfo);
+    (void)xring_vcodec_decode_vcd_hw_id(vcdId, &vcdInfo);
+
+    gLastIdr0 = idr0;
+    gLastIdr5 = idr5;
+    gLastVcmdId = vcmdId;
+    gLastVcdId = vcdId;
+    gLastVcdBuildId = bld309;
+
+    if (xring_msmmu_validate_caps(&caps, XRING_MSMMU_MEDIA1_VDEC) != XRING_MSMMU_OK ||
+        !vcmdInfo.valid || !vcdInfo.valid || ((syn50 & (1u << 20)) == 0u)) {
+        gLastFailStage = 73u;
+        gLastFailRc = -4;
+        gS2a1Err = -4;
+        kprintf("[XRING_VCODEC] mode6(s2a1) FAIL stg=73(id/syn50) vcmd=0x%08x vcd=0x%08x syn50=0x%08x bld=0x%08x\n",
+                vcmdId, vcdId, syn50, bld309);
+        (void)xring_vcodec_vdec_pm_power_off(&hw->pmFsm);
+        kernelDmaReleaseAll(&hw->dmaPool);
+        unmapLiveVdecWindows(hw);
+        IOFreeData(swregs, sizeof(uint32_t) * XRING_VC9000D_SWREG_COUNT);
+        IOFreeData(hw, sizeof(LiveVdecHwState));
+        return -4;
+    }
+
+    /* Configure media1_smmu in Global Bypass (CR0.SMMUEN=0, GBPA.ABORT=0):
+     * unlink TBU0 before reprogramming SMMU, then relink TBU0. */
+    struct XringMsmmuHwOps hops = { liveVdecSmmuRd32, liveVdecSmmuWr32, liveVdecSmmuWr64 };
+    if (hw->pmFsm.tbu0_linked) {
+        (void)liveVdecTbu0Ctrl(hw, false, 2u, 3u, 0u);
+        hw->pmFsm.tbu0_linked = false;
+    }
+    int bpRc = xring_msmmu_hw_enable_bypass(&hops, hw, 10000u);
+    int tbuRc = (bpRc == XRING_MSMMU_OK) ? liveVdecTbu0Ctrl(hw, true, 2u, 3u, 1u) : -1;
+    if (tbuRc == 0) {
+        hw->pmFsm.tbu0_linked = true;
+    }
+    gLastSmmuCr0 = liveVdecSmmuRd32(hw, XRING_MSMMU_REG_CR0);
+    if (bpRc != XRING_MSMMU_OK || tbuRc != 0) {
+        gLastFailStage = 74u;
+        gLastFailRc = (bpRc != XRING_MSMMU_OK) ? bpRc : tbuRc;
+        gS2a1Err = gLastFailRc;
+        kprintf("[XRING_VCODEC] mode6(s2a1) FAIL stg=74(bypass) bp=%d tbu=%d cr0=0x%x\n",
+                bpRc, tbuRc, gLastSmmuCr0);
+        (void)xring_vcodec_vdec_pm_power_off(&hw->pmFsm);
+        kernelDmaReleaseAll(&hw->dmaPool);
+        unmapLiveVdecWindows(hw);
+        IOFreeData(swregs, sizeof(uint32_t) * XRING_VC9000D_SWREG_COUNT);
+        IOFreeData(hw, sizeof(LiveVdecHwState));
+        return gLastFailRc;
+    }
+    gLastVdecDmaMode = 2u;
+
+    /* Stage DMA page layout (3x 16 KiB physically contiguous <8 GiB / <40-bit pages):
+     *   cmdPage: +0x0000 cmdbuf (4K), +0x1000 status (4K), +0x2000 H.264 IDR (4K), +0x3000 qtable (4K)
+     *   dpbPage: +0x0000 dpbY (4K),   +0x1000 dpbUV (4K),  +0x2000 dpbDMV (8K)
+     *   ppuPage: +0x0000 ppuY (4K),   +0x1000 ppuUV (4K),  +0x2000 guard (8K) */
+    auto *cmdBase  = reinterpret_cast<uint8_t *>(cmdPageVa);
+    auto *cmdVa    = reinterpret_cast<uint32_t *>(cmdBase + 0x0000u);
+    auto *statusVa = reinterpret_cast<uint32_t *>(cmdBase + 0x1000u);
+    auto *streamVa = cmdBase + 0x2000u;
+    auto *qtableVa = cmdBase + 0x3000u;
+    auto *dpbBase  = reinterpret_cast<uint8_t *>(dpbPageVa);
+    auto *ppuBase  = reinterpret_cast<uint8_t *>(ppuPageVa);
+    auto *ppuYVa   = ppuBase + 0x0000u;
+    auto *ppuUvVa  = ppuBase + 0x1000u;
+
+    for (uint32_t i = 0u; i < 16u; ++i) statusVa[i] = 0xDEADBEEFu;
+    memset(streamVa, 0, 4096u);
+    memcpy(streamVa, kXringVdecS2a1IdrSliceAnnexB, XRING_VDEC_S2A1_IDR_SLICE_LEN);
+    memset(qtableVa, 0, 4096u);
+    memset(dpbBase, 0x33, XRING_MSMMU_PAGE_SIZE_16K);
+    memset(ppuYVa, 0xA5, 4096u);
+    memset(ppuUvVa, 0x5A, 4096u);
+
+    arm64CacheInvalPoC(nullptr, statusVa, 256u);
+    arm64CacheCleanPoC(nullptr, streamVa, 4096u);
+    arm64CacheCleanPoC(nullptr, qtableVa, 4096u);
+    arm64CacheInvalPoC(nullptr, dpbBase, XRING_MSMMU_PAGE_SIZE_16K);
+    arm64CacheInvalPoC(nullptr, ppuBase, XRING_MSMMU_PAGE_SIZE_16K);
+
+    struct XringVdecH264IdrParams params = xring_vdec_s2a1_default_params();
+    struct XringVdecH264IdrBuffers bufs;
+    bufs.stream_pa  = cmdPagePa + 0x2000ULL;
+    bufs.qtable_pa  = cmdPagePa + 0x3000ULL;
+    bufs.dpb_y_pa   = dpbPagePa + 0x0000ULL;
+    bufs.dpb_uv_pa  = dpbPagePa + 0x1000ULL;
+    bufs.dpb_dmv_pa = dpbPagePa + 0x2000ULL;
+    bufs.ppu_y_pa   = ppuPagePa + 0x0000ULL;
+    bufs.ppu_uv_pa  = ppuPagePa + 0x1000ULL;
+    bufs.status_pa  = cmdPagePa + 0x1000ULL;
+
+    uint32_t cmdBytes = 0u;
+    int buildRc = xring_vdec_h264_idr_build_regs(&params, &bufs, swregs);
+    if (buildRc == 0) {
+        buildRc = xring_vdec_h264_idr_build_vcmd(swregs, bufs.status_pa, cmdVa, 4096u, &cmdBytes);
+    }
+    if (buildRc != 0) {
+        gLastFailStage = 75u;
+        gLastFailRc = buildRc;
+        gS2a1Err = buildRc;
+        kprintf("[XRING_VCODEC] mode6(s2a1) FAIL stg=75(build) rc=%d\n", buildRc);
+        (void)xring_vcodec_vdec_pm_power_off(&hw->pmFsm);
+        kernelDmaReleaseAll(&hw->dmaPool);
+        unmapLiveVdecWindows(hw);
+        IOFreeData(swregs, sizeof(uint32_t) * XRING_VC9000D_SWREG_COUNT);
+        IOFreeData(hw, sizeof(LiveVdecHwState));
+        return buildRc;
+    }
+    arm64CacheCleanPoC(nullptr, cmdVa, cmdBytes);
+
+    /* Kick VCMD + bounded wait (max 100 ms: 2000 * 50 us) */
+    resetLiveVdecVcmd(hw);
+    winWr32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_CONTROL, 0x0u);
+    winWr32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_INT_CTL, 0x5Fu);
+    winWr32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_TIMEOUT, 0x80000000u | 50000000u);
+    winWr32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_AXI_CFG, 0x00100000u);
+    winWr32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_EXE_ADDR_LSB,
+            static_cast<uint32_t>(cmdPagePa & 0xFFFFFFFFULL));
+    winWr32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_EXE_ADDR_MSB,
+            static_cast<uint32_t>(cmdPagePa >> 32));
+    winWr32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_EXE_LENGTH, cmdBytes / 8u);
+    winWr32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_EXE_ID, 0u);
+    winWr32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_RDY_CNT, 1u);
+
+    uint64_t t0 = arm64ReadCntpct();
+    uint64_t frq = arm64ReadCntfrq();
+    winWr32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_CONTROL, 0x1u);
+    gHwJobsSubmitted++;
+
+    uint32_t irqStat = 0u;
+    uint32_t polls = 0u;
+    for (polls = 0u; polls < 2000u; ++polls) {
+        irqStat = winRd32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_INT_STATUS);
+        if ((irqStat & 0x1Fu) != 0u) {
+            winWr32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_INT_STATUS, irqStat & 0x1Fu);
+            break;
+        }
+        IODelay(50u);
+    }
+    uint64_t t1 = arm64ReadCntpct();
+    uint32_t dtUs = xring_vcodec_safe_dt_us(t0, t1, frq, polls * 50u);
+
+    uint32_t workSt = winRd32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_WORK_STATE);
+    uint32_t exeCnt = winRd32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_EXE_CNT);
+    uint32_t cmdExe = winRd32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_CMD_EXE);
+    uint32_t axiAr  = winRd32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_AXI_TOTALAR);
+    uint32_t axiR   = winRd32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_AXI_TOTALR);
+    uint32_t axiAw  = winRd32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_AXI_TOTALAW);
+    uint32_t axiW   = winRd32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_AXI_TOTALW);
+    uint32_t axiB   = winRd32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_AXI_TOTALB);
+    uint32_t liveSw1 = winRd32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_MAIN + XRING_VCODEC_VCD_REG_INTERRUPT);
+    resetLiveVdecVcmd(hw);
+
+    /* Coherent readback: dc civac + dsb sy on status, PPU0 NV12 Y/UV, and DPB diag bytes */
+    arm64CacheInvalPoC(nullptr, statusVa, 256u);
+    arm64CacheInvalPoC(nullptr, ppuYVa, 4096u);
+    arm64CacheInvalPoC(nullptr, ppuUvVa, 2048u);
+    arm64CacheInvalPoC(nullptr, dpbBase, 256u);
+
+    uint32_t rregSw0   = statusVa[0];
+    uint32_t rregSw1   = statusVa[1];
+    uint32_t strmEndHi = statusVa[4];
+    uint32_t strmEndLo = statusVa[5];
+    uint32_t perfCyc   = statusVa[7];
+
+    struct XringVdecS2a1VerifyResult ver;
+    (void)xring_vdec_s2a1_verify_output(rregSw1, irqStat, ppuYVa, ppuUvVa, &ver);
+
+    uint32_t ppuYHead  = (static_cast<uint32_t>(ppuYVa[0]) << 24) | (static_cast<uint32_t>(ppuYVa[1]) << 16) |
+                         (static_cast<uint32_t>(ppuYVa[2]) << 8) | static_cast<uint32_t>(ppuYVa[3]);
+    uint32_t ppuUvHead = (static_cast<uint32_t>(ppuUvVa[0]) << 24) | (static_cast<uint32_t>(ppuUvVa[1]) << 16) |
+                         (static_cast<uint32_t>(ppuUvVa[2]) << 8) | static_cast<uint32_t>(ppuUvVa[3]);
+    uint32_t dpbYHead  = (static_cast<uint32_t>(dpbBase[0]) << 24) | (static_cast<uint32_t>(dpbBase[1]) << 16) |
+                         (static_cast<uint32_t>(dpbBase[2]) << 8) | static_cast<uint32_t>(dpbBase[3]);
+
+    int offRc = xring_vcodec_vdec_pm_power_off(&hw->pmFsm);
+    uint32_t offStage = hw->pmFsm.fail_stage;
+    uint32_t tbu0Cg = hw->lastTbu0Cg, tbu0Pd = hw->lastTbu0Pd;
+    uint32_t tcuCg  = hw->lastTcuCg,  tcuPd  = hw->lastTcuPd;
+
+    kernelDmaReleaseAll(&hw->dmaPool);
+    unmapLiveVdecWindows(hw);
+    IOFreeData(swregs, sizeof(uint32_t) * XRING_VC9000D_SWREG_COUNT);
+    IOFreeData(hw, sizeof(LiveVdecHwState));
+
+    bool allOk = ver.all_pass && (offRc == 0);
+    if (ver.status_ok) {
+        gHwJobsCompleted++;
+    }
+    gHwDmaLoopbackOk = allOk;
+    gS2a1Pass = allOk;
+    gS2a1CrcMatch = (ver.y_crc_match && ver.uv_crc_match && ver.nv12_crc_match);
+    gS2a1DecSwreg1 = rregSw1;
+    gS2a1YCrc32 = ver.y_crc32;
+    gS2a1UvCrc32 = ver.uv_crc32;
+    gS2a1Nv12Crc32 = ver.nv12_crc32;
+    gS2a1DtUs = dtUs;
+    gS2a1Err = (ver.err_code != 0) ? ver.err_code : offRc;
+
+    if (!ver.all_pass) {
+        gLastFailStage = ver.status_ok ? 77u : 76u;
+        gLastFailRc = ver.err_code;
+    } else if (offRc != 0) {
+        gLastFailStage = (offStage != 0u) ? offStage : 78u;
+        gLastFailRc = offRc;
+    }
+
+    kprintf("[XRING_VCODEC] mode6(s2a1) %s irq=0x%x st=0x%x cnt=%u sw0=0x%08x sw1=0x%08x(live=0x%08x) "
+            "dt_us=%u cyc=%u off=%d(stg=%u tbu0=0x%x/0x%x tcu=0x%x/0x%x)\n",
+            allOk ? "PASS" : "FAIL", irqStat, workSt, exeCnt, rregSw0, rregSw1, liveSw1,
+            dtUs, perfCyc, offRc, offStage, tbu0Cg, tbu0Pd, tcuCg, tcuPd);
+    kprintf("[XRING_VCODEC] mode6(s2a1) crc y=0x%08x(exp=0x%08x) uv=0x%08x(exp=0x%08x) nv12=0x%08x(exp=0x%08x) "
+            "match=%u head(y=0x%08x,uv=0x%08x,dpb=0x%08x) axi(ar=%u,r=%u,aw=%u,w=%u,b=%u) cmd=0x%08x end=0x%08x_%08x\n",
+            ver.y_crc32, XRING_VDEC_S2A1_EXPECTED_Y_CRC32,
+            ver.uv_crc32, XRING_VDEC_S2A1_EXPECTED_UV_CRC32,
+            ver.nv12_crc32, XRING_VDEC_S2A1_EXPECTED_NV12_CRC32,
+            gS2a1CrcMatch ? 1u : 0u, ppuYHead, ppuUvHead, dpbYHead,
+            axiAr, axiR, axiAw, axiW, axiB, cmdExe, strmEndHi, strmEndLo);
+    return allOk ? 0 : gS2a1Err;
+}
+
+/* ============================================================================
+ * Live-Silicon Mode 7 (HEVC Main 8-bit NV12) & Mode 8 (HEVC Main10 10-bit P010LE)
+ * Hardware Self-Tests on XRING O1 VC9000D (vcodec@2.1 Slice 2B).
+ * Strictly preserves 3.2K 120 Hz DPU display (preserve_media1_display = true).
+ * ============================================================================ */
+
+struct HevcModeWork {
+    struct XringHevcVps vps[XRING_HEVC_MAX_VPS];
+    struct XringHevcSps sps[XRING_HEVC_MAX_SPS];
+    struct XringHevcPps pps[XRING_HEVC_MAX_PPS];
+    struct XringHevcDpb dpb;
+    struct XringHevcSliceHeader sh;
+    struct XringVdecHevcFrameBuffers fb;
+    struct XringHevcScanScratch scratch;
+    uint32_t swregs[XRING_VC9000D_SWREG_COUNT];
+};
+
+static int runLiveModeHevcIdrLocked(bool main10)
+{
+    const uint8_t modeNum = main10 ? static_cast<uint8_t>(XRING_VCODEC_HW_VDEC_HEVC10_IDR)
+                                   : static_cast<uint8_t>(XRING_VCODEC_HW_VDEC_HEVC8_IDR);
+    const char *tag = main10 ? "mode8(hevc10)" : "mode7(hevc8)";
+    const uint8_t *bsData = main10 ? kXringHevc10IdrAnnexB : kXringHevc8IdrAnnexB;
+    const size_t bsLen = main10 ? XRING_HEVC10_IDR_ANNEXB_LEN : XRING_HEVC8_IDR_ANNEXB_LEN;
+    const size_t yBytes = main10 ? XRING_HEVC_S2B_P010_Y_BYTES : XRING_HEVC_S2B_NV12_Y_BYTES;
+    const size_t uvBytes = main10 ? XRING_HEVC_S2B_P010_UV_BYTES : XRING_HEVC_S2B_NV12_UV_BYTES;
+    const uint32_t expY = main10 ? XRING_HEVC10_IDR_P010_Y_CRC32 : XRING_HEVC8_IDR_Y_CRC32;
+    const uint32_t expUv = main10 ? XRING_HEVC10_IDR_P010_UV_CRC32 : XRING_HEVC8_IDR_UV_CRC32;
+    const uint32_t expFull = main10 ? XRING_HEVC10_IDR_P010_CRC32 : XRING_HEVC8_IDR_NV12_CRC32;
+
+    gLastFailStage = 0u;
+    gLastFailRc = 0;
+    gLastVdecDmaMode = 0u;
+    gHwDmaLoopbackOk = false;
+    gS2bRan = true;
+    gS2bMode = modeNum;
+    gS2bPass = false;
+    gS2bCrcMatch = false;
+    gS2bDecSwreg1 = 0u;
+    gS2bYCrc32 = 0u;
+    gS2bUvCrc32 = 0u;
+    gS2bFullCrc32 = 0u;
+    gS2bDtUs = 0u;
+    gS2bErr = 0;
+
+    auto *hw = reinterpret_cast<LiveVdecHwState *>(IOMallocZeroData(sizeof(LiveVdecHwState)));
+    auto *wk = reinterpret_cast<HevcModeWork *>(IOMallocZeroData(sizeof(HevcModeWork)));
+    if (!hw || !wk) {
+        gLastFailStage = 80u;
+        gLastFailRc = -1;
+        gS2bErr = -1;
+        if (wk) IOFreeData(wk, sizeof(HevcModeWork));
+        if (hw) IOFreeData(hw, sizeof(LiveVdecHwState));
+        return -1;
+    }
+    if (!mapLiveVdecWindows(hw)) {
+        gLastFailStage = 80u;
+        gLastFailRc = -2;
+        gS2bErr = -2;
+        unmapLiveVdecWindows(hw);
+        IOFreeData(wk, sizeof(HevcModeWork));
+        IOFreeData(hw, sizeof(LiveVdecHwState));
+        return -2;
+    }
+
+    uint64_t *cmdPageVa = nullptr, *aux0Va = nullptr, *aux1Va = nullptr, *aux2Va = nullptr;
+    uint64_t *dpbPageVa = nullptr, *ppuPageVa = nullptr;
+    uint64_t cmdPagePa = 0ULL, aux0Pa = 0ULL, aux1Pa = 0ULL, aux2Pa = 0ULL;
+    uint64_t dpbPagePa = 0ULL, ppuPagePa = 0ULL;
+    if (kernelDmaAlloc16k(&hw->dmaPool, &cmdPageVa, &cmdPagePa) != 0 ||
+        kernelDmaAlloc16k(&hw->dmaPool, &aux0Va, &aux0Pa) != 0 ||
+        kernelDmaAlloc16k(&hw->dmaPool, &aux1Va, &aux1Pa) != 0 ||
+        kernelDmaAlloc16k(&hw->dmaPool, &aux2Va, &aux2Pa) != 0 ||
+        kernelDmaAlloc16k(&hw->dmaPool, &dpbPageVa, &dpbPagePa) != 0 ||
+        kernelDmaAlloc16k(&hw->dmaPool, &ppuPageVa, &ppuPagePa) != 0) {
+        gLastFailStage = 81u;
+        gLastFailRc = -3;
+        gS2bErr = -3;
+        kernelDmaReleaseAll(&hw->dmaPool);
+        unmapLiveVdecWindows(hw);
+        IOFreeData(wk, sizeof(HevcModeWork));
+        IOFreeData(hw, sizeof(LiveVdecHwState));
+        return -3;
+    }
+
+    struct XringVcodecVdecPmOps pmOps;
+    fillLiveVdecPmOps(&pmOps);
+    int rc = xring_vcodec_vdec_pm_init(&hw->pmFsm, &pmOps, hw, true);
+    if (rc == 0) {
+        rc = xring_vcodec_vdec_pm_power_on(&hw->pmFsm);
+    }
+    if (rc != 0) {
+        gLastFailStage = hw->pmFsm.fail_stage ? hw->pmFsm.fail_stage : 82u;
+        gLastFailRc = rc;
+        gS2bErr = rc;
+        kprintf("[XRING_VCODEC] %s FAIL stg=%u(pm_on) rc=%d\n", tag, gLastFailStage, rc);
+        kernelDmaReleaseAll(&hw->dmaPool);
+        unmapLiveVdecWindows(hw);
+        IOFreeData(wk, sizeof(HevcModeWork));
+        IOFreeData(hw, sizeof(LiveVdecHwState));
+        return rc;
+    }
+
+    uint32_t idr0   = liveVdecSmmuRd32(hw, XRING_MSMMU_REG_IDR0);
+    uint32_t idr1   = liveVdecSmmuRd32(hw, XRING_MSMMU_REG_IDR1);
+    uint32_t idr3   = liveVdecSmmuRd32(hw, XRING_MSMMU_REG_IDR3);
+    uint32_t idr5   = liveVdecSmmuRd32(hw, XRING_MSMMU_REG_IDR5);
+    uint32_t vcmdId = winRd32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_HW_ID);
+    uint32_t vcdId  = winRd32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_MAIN + XRING_VCODEC_VCD_REG_HW_ID);
+    uint32_t syn50  = winRd32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_MAIN + XRING_VCODEC_VCD_SWREG_SYNTH_CFG * 4u);
+    uint32_t syn54  = winRd32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_MAIN + XRING_VCODEC_VCD_SWREG_SYNTH_CFG_2 * 4u);
+    uint32_t bld309 = winRd32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_MAIN + XRING_VCODEC_VCD_SWREG_BUILD_ID * 4u);
+
+    struct XringMsmmuCaps caps;
+    struct XringVcodecVcmdIdInfo vcmdInfo;
+    struct XringVcodecVcdHwIdInfo vcdInfo;
+    (void)xring_msmmu_decode_caps(idr0, idr1, idr3, idr5, &caps);
+    (void)xring_vcodec_decode_vcmd_hw_id(vcmdId, &vcmdInfo);
+    (void)xring_vcodec_decode_vcd_hw_id(vcdId, &vcdInfo);
+
+    gLastIdr0 = idr0;
+    gLastIdr5 = idr5;
+    gLastVcmdId = vcmdId;
+    gLastVcdId = vcdId;
+    gLastVcdBuildId = bld309;
+
+    if (xring_msmmu_validate_caps(&caps, XRING_MSMMU_MEDIA1_VDEC) != XRING_MSMMU_OK ||
+        !vcmdInfo.valid || !vcdInfo.valid) {
+        gLastFailStage = 83u;
+        gLastFailRc = -4;
+        gS2bErr = -4;
+        kprintf("[XRING_VCODEC] %s FAIL stg=83(id) vcmd=0x%08x vcd=0x%08x syn50=0x%08x syn54=0x%08x\n",
+                tag, vcmdId, vcdId, syn50, syn54);
+        (void)xring_vcodec_vdec_pm_power_off(&hw->pmFsm);
+        kernelDmaReleaseAll(&hw->dmaPool);
+        unmapLiveVdecWindows(hw);
+        IOFreeData(wk, sizeof(HevcModeWork));
+        IOFreeData(hw, sizeof(LiveVdecHwState));
+        return -4;
+    }
+
+    struct XringMsmmuHwOps hops = { liveVdecSmmuRd32, liveVdecSmmuWr32, liveVdecSmmuWr64 };
+    if (hw->pmFsm.tbu0_linked) {
+        (void)liveVdecTbu0Ctrl(hw, false, 2u, 3u, 0u);
+        hw->pmFsm.tbu0_linked = false;
+    }
+    int bpRc = xring_msmmu_hw_enable_bypass(&hops, hw, 10000u);
+    int tbuRc = (bpRc == XRING_MSMMU_OK) ? liveVdecTbu0Ctrl(hw, true, 2u, 3u, 1u) : -1;
+    if (tbuRc == 0) {
+        hw->pmFsm.tbu0_linked = true;
+    }
+    gLastSmmuCr0 = liveVdecSmmuRd32(hw, XRING_MSMMU_REG_CR0);
+    if (bpRc != XRING_MSMMU_OK || tbuRc != 0) {
+        gLastFailStage = 84u;
+        gLastFailRc = (bpRc != XRING_MSMMU_OK) ? bpRc : tbuRc;
+        gS2bErr = gLastFailRc;
+        kprintf("[XRING_VCODEC] %s FAIL stg=84(bypass) bp=%d tbu=%d cr0=0x%x\n", tag, bpRc, tbuRc, gLastSmmuCr0);
+        (void)xring_vcodec_vdec_pm_power_off(&hw->pmFsm);
+        kernelDmaReleaseAll(&hw->dmaPool);
+        unmapLiveVdecWindows(hw);
+        IOFreeData(wk, sizeof(HevcModeWork));
+        IOFreeData(hw, sizeof(LiveVdecHwState));
+        return gLastFailRc;
+    }
+    gLastVdecDmaMode = 2u;
+
+    /* Parse golden HEVC Annex-B bitstream */
+    struct XringHevcAuScanResult scan;
+    int parseRc = xring_hevc_scan_annexb_au(bsData, bsLen, wk->vps, wk->sps, wk->pps, &wk->scratch, &scan);
+    if (parseRc == 0) {
+        parseRc = xring_hevc_parse_slice_header(scan.slice_nal_hdr0, scan.slice_nal_hdr1,
+                                                bsData + scan.slice_payload_offset,
+                                                scan.slice_payload_len, wk->sps, wk->pps,
+                                                wk->scratch.rbsp, sizeof(wk->scratch.rbsp), &wk->sh);
+    }
+    if (parseRc != 0) {
+        gLastFailStage = 85u;
+        gLastFailRc = parseRc;
+        gS2bErr = parseRc;
+        kprintf("[XRING_VCODEC] %s FAIL stg=85(parse) rc=%d\n", tag, parseRc);
+        (void)xring_vcodec_vdec_pm_power_off(&hw->pmFsm);
+        kernelDmaReleaseAll(&hw->dmaPool);
+        unmapLiveVdecWindows(hw);
+        IOFreeData(wk, sizeof(HevcModeWork));
+        IOFreeData(hw, sizeof(LiveVdecHwState));
+        return parseRc;
+    }
+
+    const struct XringHevcPps *hpps = &wk->pps[wk->sh.pps_id];
+    const struct XringHevcSps *hsps = &wk->sps[hpps->sps_id];
+    xring_hevc_dpb_reset(&wk->dpb, 2u);
+    int32_t curPoc = xring_hevc_compute_poc(&wk->dpb, hsps, &wk->sh);
+    xring_hevc_dpb_prepare_refs(&wk->dpb, hsps, &wk->sh, curPoc);
+
+    /* Stage 6x 16 KiB physically contiguous <40-bit DMA pages:
+     *   cmdPage: +0x0000 VCMD(4K), +0x1000 status(4K), +0x2000 stream(4K), +0x3000 tile(2K), +0x3800 scale(2K)
+     *   aux0:    vert_filt(16K)
+     *   aux1:    sao_filt(16K)
+     *   aux2:    +0x0000 bsd_ctrl(4K), +0x1000 vert_mv(4K), +0x2000 aux_edge(8K)
+     *   dpbPage: +0x0000 dpb_y(8K), +0x2000 dpb_uv(4K), +0x3000 dpb_dmv(4K)
+     *   ppuPage: +0x0000 ppu_y(8K), +0x2000 ppu_uv(4K), +0x3000 guard(4K) */
+    auto *cmdBase  = reinterpret_cast<uint8_t *>(cmdPageVa);
+    auto *cmdVa    = reinterpret_cast<uint32_t *>(cmdBase + 0x0000u);
+    auto *statusVa = reinterpret_cast<uint32_t *>(cmdBase + 0x1000u);
+    auto *streamVa = cmdBase + 0x2000u;
+    auto *tileVa   = reinterpret_cast<uint16_t *>(cmdBase + 0x3000u);
+    auto *scaleVa  = cmdBase + 0x3800u;
+    auto *dpbBase  = reinterpret_cast<uint8_t *>(dpbPageVa);
+    auto *ppuBase  = reinterpret_cast<uint8_t *>(ppuPageVa);
+    auto *ppuYVa   = ppuBase + 0x0000u;
+    auto *ppuUvVa  = ppuBase + 0x2000u;
+
+    for (uint32_t i = 0u; i < 16u; ++i) statusVa[i] = 0xDEADBEEFu;
+    memset(streamVa, 0, 4096u);
+    memcpy(streamVa, bsData + scan.slice_sc_offset, scan.vcl_stream_len);
+    memset(tileVa, 0, 2048u);
+    (void)xring_vdec_hevc_build_tile_info(hsps, hpps, tileVa, 2048u);
+    xring_hevc_pack_scaling_list_dma(
+        hpps->pps_scaling_list_data_present ? &hpps->scaling : &hsps->scaling,
+        scaleVa, 2048u);
+    memset(aux0Va, 0, XRING_MSMMU_PAGE_SIZE_16K);
+    memset(aux1Va, 0, XRING_MSMMU_PAGE_SIZE_16K);
+    memset(aux2Va, 0, XRING_MSMMU_PAGE_SIZE_16K);
+    memset(dpbBase, 0x33, XRING_MSMMU_PAGE_SIZE_16K);
+    memset(ppuYVa, 0xA5, 8192u);
+    memset(ppuUvVa, 0x5A, 4096u);
+
+    wk->fb.stream_pa     = cmdPagePa + 0x2000ULL;
+    wk->fb.stream_len    = static_cast<uint32_t>(scan.vcl_stream_len);
+    wk->fb.stream_buf_len = 4096u;
+    wk->fb.tile_info_pa  = cmdPagePa + 0x3000ULL;
+    wk->fb.scale_list_pa = cmdPagePa + 0x3800ULL;
+    wk->fb.vert_filt_pa  = aux0Pa;
+    wk->fb.sao_filt_pa   = aux1Pa;
+    wk->fb.bsd_ctrl_pa   = aux2Pa + 0x0000ULL;
+    wk->fb.vert_mv_pa    = aux2Pa + 0x1000ULL;
+    wk->fb.aux_edge_pa   = aux2Pa + 0x2000ULL;
+    wk->fb.cur_dpb_y_pa  = dpbPagePa + 0x0000ULL;
+    wk->fb.cur_dpb_uv_pa = dpbPagePa + 0x2000ULL;
+    wk->fb.cur_dpb_dmv_pa = dpbPagePa + 0x3000ULL;
+    wk->fb.ppu_y_pa      = ppuPagePa + 0x0000ULL;
+    wk->fb.ppu_uv_pa     = ppuPagePa + 0x2000ULL;
+    wk->fb.ppu_out_mode  = main10 ? XRING_HEVC_PPU0_OUT_P010_10BIT : XRING_HEVC_PPU0_OUT_NV12_8BIT;
+    wk->fb.status_pa     = cmdPagePa + 0x1000ULL;
+
+    uint32_t cmdBytes = 0u;
+    int buildRc = xring_vdec_hevc_build_regs(hsps, hpps, &wk->sh, &wk->dpb, &wk->fb, 1u, wk->swregs);
+    if (buildRc == 0) {
+        buildRc = xring_vdec_hevc_build_vcmd(wk->swregs, wk->fb.status_pa, cmdVa, 4096u, &cmdBytes);
+    }
+    if (buildRc != 0) {
+        gLastFailStage = 86u;
+        gLastFailRc = buildRc;
+        gS2bErr = buildRc;
+        kprintf("[XRING_VCODEC] %s FAIL stg=86(build) rc=%d\n", tag, buildRc);
+        (void)xring_vcodec_vdec_pm_power_off(&hw->pmFsm);
+        kernelDmaReleaseAll(&hw->dmaPool);
+        unmapLiveVdecWindows(hw);
+        IOFreeData(wk, sizeof(HevcModeWork));
+        IOFreeData(hw, sizeof(LiveVdecHwState));
+        return buildRc;
+    }
+
+    arm64CacheCleanPoC(nullptr, cmdVa, cmdBytes);
+    arm64CacheCleanPoC(nullptr, streamVa, 4096u);
+    arm64CacheCleanPoC(nullptr, tileVa, 4096u);
+    arm64CacheCleanPoC(nullptr, aux0Va, XRING_MSMMU_PAGE_SIZE_16K);
+    arm64CacheCleanPoC(nullptr, aux1Va, XRING_MSMMU_PAGE_SIZE_16K);
+    arm64CacheCleanPoC(nullptr, aux2Va, XRING_MSMMU_PAGE_SIZE_16K);
+    arm64CacheInvalPoC(nullptr, statusVa, 256u);
+    arm64CacheInvalPoC(nullptr, dpbBase, XRING_MSMMU_PAGE_SIZE_16K);
+    arm64CacheInvalPoC(nullptr, ppuBase, XRING_MSMMU_PAGE_SIZE_16K);
+
+    resetLiveVdecVcmd(hw);
+    winWr32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_CONTROL, 0x0u);
+    winWr32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_INT_CTL, 0x5Fu);
+    winWr32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_TIMEOUT, 0x80000000u | 50000000u);
+    winWr32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_AXI_CFG, 0x00100000u);
+    winWr32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_EXE_ADDR_LSB,
+            static_cast<uint32_t>(cmdPagePa & 0xFFFFFFFFULL));
+    winWr32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_EXE_ADDR_MSB,
+            static_cast<uint32_t>(cmdPagePa >> 32));
+    winWr32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_EXE_LENGTH, cmdBytes / 8u);
+    winWr32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_EXE_ID, 0u);
+    winWr32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_RDY_CNT, 1u);
+
+    uint64_t t0 = arm64ReadCntpct();
+    uint64_t frq = arm64ReadCntfrq();
+    winWr32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_CONTROL, 0x1u);
+    gHwJobsSubmitted++;
+
+    uint32_t irqStat = 0u, polls = 0u;
+    for (polls = 0u; polls < 2000u; ++polls) {
+        irqStat = winRd32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_INT_STATUS);
+        if ((irqStat & 0x1Fu) != 0u) {
+            winWr32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_INT_STATUS, irqStat & 0x1Fu);
+            break;
+        }
+        IODelay(50u);
+    }
+    uint64_t t1 = arm64ReadCntpct();
+    uint32_t dtUs = xring_vcodec_safe_dt_us(t0, t1, frq, polls * 50u);
+    uint32_t workSt  = winRd32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_WORK_STATE);
+    uint32_t exeCnt  = winRd32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_EXE_CNT);
+    uint32_t cmdExe  = winRd32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_CMD_EXE);
+    uint32_t axiAr   = winRd32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_AXI_TOTALAR);
+    uint32_t axiR    = winRd32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_AXI_TOTALR);
+    uint32_t axiAw   = winRd32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_AXI_TOTALAW);
+    uint32_t axiW    = winRd32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_AXI_TOTALW);
+    uint32_t axiB    = winRd32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_AXI_TOTALB);
+    uint32_t liveSw1 = winRd32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_MAIN + XRING_VCODEC_VCD_REG_INTERRUPT);
+    resetLiveVdecVcmd(hw);
+
+    arm64CacheInvalPoC(nullptr, statusVa, 256u);
+    arm64CacheInvalPoC(nullptr, ppuYVa, yBytes);
+    arm64CacheInvalPoC(nullptr, ppuUvVa, uvBytes);
+    arm64CacheInvalPoC(nullptr, dpbBase, 256u);
+
+    uint32_t rregSw0   = statusVa[0];
+    uint32_t rregSw1   = statusVa[1];
+    uint32_t strmEndHi = statusVa[4];
+    uint32_t strmEndLo = statusVa[5];
+    uint32_t perfCyc   = statusVa[7];
+
+    struct XringVdecS2bVerifyResult ver;
+    (void)xring_vdec_hevc_verify_s2b_output(rregSw1, irqStat, ppuYVa, yBytes, ppuUvVa, uvBytes,
+                                            expY, expUv, expFull, &ver);
+
+    uint32_t ppuYHead  = (static_cast<uint32_t>(ppuYVa[0]) << 24) | (static_cast<uint32_t>(ppuYVa[1]) << 16) |
+                         (static_cast<uint32_t>(ppuYVa[2]) << 8) | static_cast<uint32_t>(ppuYVa[3]);
+    uint32_t ppuUvHead = (static_cast<uint32_t>(ppuUvVa[0]) << 24) | (static_cast<uint32_t>(ppuUvVa[1]) << 16) |
+                         (static_cast<uint32_t>(ppuUvVa[2]) << 8) | static_cast<uint32_t>(ppuUvVa[3]);
+    uint32_t dpbYHead  = (static_cast<uint32_t>(dpbBase[0]) << 24) | (static_cast<uint32_t>(dpbBase[1]) << 16) |
+                         (static_cast<uint32_t>(dpbBase[2]) << 8) | static_cast<uint32_t>(dpbBase[3]);
+
+    int offRc = xring_vcodec_vdec_pm_power_off(&hw->pmFsm);
+    uint32_t offStage = hw->pmFsm.fail_stage;
+    uint32_t tbu0Cg = hw->lastTbu0Cg, tbu0Pd = hw->lastTbu0Pd;
+    uint32_t tcuCg  = hw->lastTcuCg,  tcuPd  = hw->lastTcuPd;
+    kernelDmaReleaseAll(&hw->dmaPool);
+    unmapLiveVdecWindows(hw);
+    IOFreeData(wk, sizeof(HevcModeWork));
+    IOFreeData(hw, sizeof(LiveVdecHwState));
+
+    bool allOk = ver.all_pass && (offRc == 0);
+    if (ver.status_ok) gHwJobsCompleted++;
+    gHwDmaLoopbackOk = allOk;
+    gS2bPass = allOk;
+    gS2bCrcMatch = (ver.y_crc_match && ver.uv_crc_match && ver.full_crc_match);
+    gS2bDecSwreg1 = rregSw1;
+    gS2bYCrc32 = ver.y_crc32;
+    gS2bUvCrc32 = ver.uv_crc32;
+    gS2bFullCrc32 = ver.full_crc32;
+    gS2bDtUs = dtUs;
+    gS2bErr = (ver.err_code != 0) ? ver.err_code : offRc;
+
+    if (!ver.all_pass) {
+        gLastFailStage = ver.status_ok ? 88u : 87u;
+        gLastFailRc = ver.err_code;
+    } else if (offRc != 0) {
+        gLastFailStage = (offStage != 0u) ? offStage : 89u;
+        gLastFailRc = offRc;
+    }
+
+    kprintf("[XRING_VCODEC] %s %s irq=0x%x st=0x%x cnt=%u sw0=0x%08x sw1=0x%08x(live=0x%08x) "
+            "dt_us=%u cyc=%u off=%d(stg=%u tbu0=0x%x/0x%x tcu=0x%x/0x%x)\n",
+            tag, allOk ? "PASS" : "FAIL", irqStat, workSt, exeCnt, rregSw0, rregSw1, liveSw1,
+            dtUs, perfCyc, offRc, offStage, tbu0Cg, tbu0Pd, tcuCg, tcuPd);
+    kprintf("[XRING_VCODEC] %s crc y=0x%08x(exp=0x%08x) uv=0x%08x(exp=0x%08x) full=0x%08x(exp=0x%08x) "
+            "match=%u head(y=0x%08x,uv=0x%08x,dpb=0x%08x) axi(ar=%u,r=%u,aw=%u,w=%u,b=%u) cmd=0x%08x end=0x%08x_%08x\n",
+            tag, ver.y_crc32, expY, ver.uv_crc32, expUv, ver.full_crc32, expFull,
+            gS2bCrcMatch ? 1u : 0u, ppuYHead, ppuUvHead, dpbYHead,
+            axiAr, axiR, axiAw, axiW, axiB, cmdExe, strmEndHi, strmEndLo);
+    return allOk ? 0 : gS2bErr;
 }
 
 /* ============================================================================
@@ -1866,6 +2633,15 @@ struct VirtCodecPlatform {
     bool dpuBypassActive;
     bool media1OffVoted;
     bool tbu0On;
+    bool m1VdecClksOn;
+    bool gate0TrapViolated;
+    bool m1AxifeOn;
+    uint32_t m1Rst0WhileTbu0Linked;
+    uint32_t m1DpuMaskTouched;
+    uint32_t m1VcdSw1;
+    uint32_t m1VcmdResets;
+    uint32_t m1SmmuBypassCalls;
+    uint32_t m1UdelayCalls;
     uint32_t m1GpcIntr;
     uint32_t m1Tbu0Regs[8];
     uint32_t m1IdRegs[32];
@@ -2034,13 +2810,68 @@ static void stM1CrgWr(void *ctx, uint32_t off, uint32_t val)
     auto *p = reinterpret_cast<VirtCodecPlatform *>(ctx);
     if (off == XRING_VCODEC_M1_CRG_DPU_DVFS_BYPASS) {
         p->dpuBypassActive = (val == 0x00010001u);
+    } else if (off == XRING_VCODEC_M1_CRG_CLKGT2_W1S) {
+        if ((val & XRING_VCODEC_M1_CLKGT2_VDEC_NON_AO_MASK) != 0u) p->m1VdecClksOn = true;
+    } else if (off == XRING_VCODEC_M1_CRG_CLKGT2_W1C) {
+        if ((val & XRING_VCODEC_M1_CLKGT2_VDEC_NON_AO_MASK) != 0u) p->m1VdecClksOn = false;
     } else if (off == XRING_VCODEC_M1_CRG_GPC_PU_REQ_VDEC) {
         p->m1GpcIntr = (val == XRING_VCODEC_M1_GPC_HIMASK_ENABLE)
                            ? XRING_VCODEC_M1_GPC_PWR_ON_DONE_BIT
                            : XRING_VCODEC_M1_GPC_PWR_OFF_DONE_BIT;
     } else if (off == XRING_VCODEC_M1_CRG_INTR_CLR_VDEC) {
         p->m1GpcIntr = 0u;
+    } else if (off == XRING_VCODEC_M1_CRG_RST0_W1C || off == XRING_VCODEC_M1_CRG_RST0_W1S) {
+        if ((val & (0x1FFFFu << 6)) != 0u) p->m1DpuMaskTouched++;
+        if (off == XRING_VCODEC_M1_CRG_RST0_W1C && p->tbu0On) p->m1Rst0WhileTbu0Linked++;
     }
+}
+static int stM1Axife(void *ctx, bool en)
+{
+    auto *p = reinterpret_cast<VirtCodecPlatform *>(ctx);
+    if (!p) return -1;
+    p->m1AxifeOn = en;
+    return 0;
+}
+static int stM1VcmdAbort(void *ctx)
+{
+    (void)ctx;
+    return 0;
+}
+static void stM1VcmdReset(void *ctx)
+{
+    auto *p = reinterpret_cast<VirtCodecPlatform *>(ctx);
+    if (p) p->m1VcmdResets++;
+}
+static uint32_t stM1VcdRd32(void *ctx, uint32_t off)
+{
+    auto *p = reinterpret_cast<VirtCodecPlatform *>(ctx);
+    if (!p || off != XRING_VCODEC_VCD_REG_INTERRUPT) return 0u;
+    return p->m1VcdSw1;
+}
+static void stM1VcdWr32(void *ctx, uint32_t off, uint32_t val)
+{
+    auto *p = reinterpret_cast<VirtCodecPlatform *>(ctx);
+    if (!p || off != XRING_VCODEC_VCD_REG_INTERRUPT) return;
+    if ((val & XRING_VCODEC_VCD_SW1_DEC_ABORT_E) != 0u) {
+        p->m1VcdSw1 &= ~XRING_VCODEC_VCD_SW1_DEC_E;
+        p->m1VcdSw1 |= XRING_VCODEC_VCD_SW1_DEC_ABORT_INT;
+    } else if (val == 0u) {
+        p->m1VcdSw1 = 0u;
+    } else {
+        p->m1VcdSw1 &= ~(val & XRING_VCODEC_VCD_SW1_CLRINT_MASK);
+    }
+}
+static int stM1SmmuBypass(void *ctx)
+{
+    auto *p = reinterpret_cast<VirtCodecPlatform *>(ctx);
+    if (!p || p->tbu0On) return -1; /* SMMU reprogramming strictly with TBU0 unlinked */
+    p->m1SmmuBypassCalls++;
+    return XRING_MSMMU_OK;
+}
+static void stM1Udelay(void *ctx, uint32_t)
+{
+    auto *p = reinterpret_cast<VirtCodecPlatform *>(ctx);
+    if (p) p->m1UdelayCalls++;
 }
 static int stM1XspReg(void *ctx, uint16_t pid, uint32_t rid, bool en)
 {
@@ -2054,7 +2885,13 @@ static int stM1XspReg(void *ctx, uint16_t pid, uint32_t rid, bool en)
 static int stTbu0(void *ctx, bool en, uint32_t sid, uint32_t ssid, uint32_t ssidv)
 {
     auto *p = reinterpret_cast<VirtCodecPlatform *>(ctx);
-    int rc = xring_msmmu_qch_power_ctrl(stQchRd, stQchWr, p->m1Tbu0Regs, true, en, 64u);
+    /* Gate 0 hardware invariant: during power-off, aclk_vdec_axi/pclk_vdec_cfg MUST still be ON! */
+    if (!en && !p->m1VdecClksOn) {
+        p->gate0TrapViolated = true;
+        return XRING_MSMMU_ERR_TIMEOUT;
+    }
+    int rc = xring_msmmu_qch_power_ctrl_ex(stQchRd, stQchWr, p->m1Tbu0Regs, true, en, 64u,
+                                           stM1Udelay, p, nullptr, nullptr);
     if (rc == 0 && en) xring_msmmu_program_sid_ports(stM1IdWr, p, XRING_MSMMU_MEDIA1_VDEC, sid, ssid, ssidv);
     if (rc == 0) p->tbu0On = en;
     return rc;
@@ -2070,6 +2907,30 @@ struct VcodecSelftestWork {
     struct XringVcodecBridge bridge;
     struct XringVcodecVdecPmFsm vdecFsm;
     uint32_t vdecCmdBuf[64];
+    uint32_t s2a1Regs[XRING_VC9000D_SWREG_COUNT];
+    uint32_t s2a1CmdBuf[1024];
+    uint8_t s2a1DummyY[XRING_VDEC_S2A1_Y_SIZE];
+    uint8_t s2a1DummyUv[XRING_VDEC_S2A1_UV_SIZE];
+    /* vcodec@2.0 Slice 2A-2 selftest scratch (heap-allocated) */
+    struct XringH264Sps stSps[XRING_H264_MAX_SPS];
+    struct XringH264Pps stPps[XRING_H264_MAX_PPS];
+    struct XringH264Dpb stDpb;
+    struct XringH264SliceHeader stSh;
+    struct XringVdecH264FrameBuffers stFb;
+    uint8_t stRbsp[XRING_H264_RBSP_SCRATCH_BYTES];
+    uint8_t stQtable[4096];
+    uint8_t stAuIn[4096];
+    uint8_t stAuOut[4096];
+    /* vcodec@2.1 Slice 2B HEVC selftest scratch (heap-allocated) */
+    struct XringHevcVps stHVps[XRING_HEVC_MAX_VPS];
+    struct XringHevcSps stHSps[XRING_HEVC_MAX_SPS];
+    struct XringHevcPps stHPps[XRING_HEVC_MAX_PPS];
+    struct XringHevcDpb stHDpb;
+    struct XringHevcSliceHeader stHSh;
+    struct XringVdecHevcFrameBuffers stHFb;
+    struct XringHevcScanScratch stHScratch;
+    uint16_t stHTile[64];
+    uint8_t stHScale[XRING_HEVC_SCALING_LIST_DMA_BYTES];
 };
 
 static __attribute__((noinline)) int runKernelVcodecSelftest(uint32_t *passedOut)
@@ -2392,12 +3253,564 @@ static __attribute__((noinline)) int runKernelVcodecSelftest(uint32_t *passedOut
         }
     }
 
+    /* 11. Gate 0 teardown ordering trap (TBU0 unlink strictly BEFORE CLKGT2_W1C) + granular fail stages */
+    {
+        w->plat.gate0TrapViolated = false;
+        w->plat.m1VdecClksOn = false;
+        struct XringVcodecVdecPmOps vops;
+        memset(&vops, 0, sizeof(vops));
+        vops.media1_crg_rd32 = stM1CrgRd;
+        vops.media1_crg_wr32 = stM1CrgWr;
+        vops.xsp_regulator = stM1XspReg;
+        vops.smmu_tbu0_ctrl = stTbu0;
+        vops.udelay_fn = stM1Udelay;
+        bool ok = (xring_vcodec_vdec_pm_init(&w->vdecFsm, &vops, &w->plat, true) == 0) &&
+                  (xring_vcodec_vdec_pm_power_on(&w->vdecFsm) == 0) &&
+                  w->plat.m1VdecClksOn &&
+                  (xring_vcodec_vdec_pm_power_off(&w->vdecFsm) == 0) &&
+                  !w->plat.gate0TrapViolated &&
+                  !w->plat.m1VdecClksOn &&
+                  !w->plat.tbu0On &&
+                  (w->vdecFsm.fail_stage == 0u);
+        if (ok) passed++;
+    }
+
+    /* 12. Slice 2A-1 H.264 IDR SWREG/VCMD/CRC-32 + vcodec.hw=6 QEMU bypass + s2a1 diag */
+    {
+        struct XringVcodecPolicy pol6;
+        xring_vcodec_policy_init(&pol6);
+        xring_vcodec_policy_apply(&pol6, 6u, 1u, 0u);
+        bool polOk = (pol6.hw_mode == 6u) && !xring_vcodec_policy_allows_live_hw(&pol6);
+        xring_vcodec_policy_apply(&pol6, 6u, 0u, 0u);
+        polOk = polOk && xring_vcodec_policy_allows_live_hw(&pol6);
+
+        struct XringVdecH264IdrParams p = xring_vdec_s2a1_default_params();
+        struct XringVdecH264IdrBuffers b = {
+            0x100002000ULL, 0x100003000ULL, 0x100004000ULL, 0x100005000ULL,
+            0x100006000ULL, 0x100008000ULL, 0x100009000ULL, 0x100001000ULL
+        };
+        uint32_t cmdBytes = 0u;
+        const uint8_t crcVec[9] = { '1','2','3','4','5','6','7','8','9' };
+        uint32_t stdCrc = xring_vdec_crc32(crcVec, sizeof(crcVec));
+
+        memset(w->s2a1DummyY, 0xA5, sizeof(w->s2a1DummyY));
+        memset(w->s2a1DummyUv, 0x5A, sizeof(w->s2a1DummyUv));
+        struct XringVdecS2a1VerifyResult vres;
+        int vrc = xring_vdec_s2a1_verify_output(XRING_VC9000D_SW1_DEC_RDY_INT | XRING_VC9000D_SW1_DEC_IRQ,
+                                                XRING_VCODEC_VCMD_IRQ_END,
+                                                w->s2a1DummyY, w->s2a1DummyUv, &vres);
+
+        struct XringVcodecDiagSnap s6;
+        memset(&s6, 0, sizeof(s6));
+        s6.hw_mode = 6u;
+        s6.vdec_display_preserved = true;
+        s6.s2a1_ran = true;
+        s6.s2a1_pass = true;
+        s6.s2a1_crc_match = true;
+        s6.s2a1_dec_swreg1 = 0x00001100u;
+        s6.s2a1_y_crc32 = XRING_VDEC_S2A1_EXPECTED_Y_CRC32;
+        s6.s2a1_uv_crc32 = XRING_VDEC_S2A1_EXPECTED_UV_CRC32;
+        s6.s2a1_dt_us = 250u;
+        char line6[384];
+        size_t n6 = xring_vcodec_format_diag_line(&s6, line6, sizeof(line6));
+
+        bool ok = polOk &&
+                  (xring_vdec_h264_idr_build_regs(&p, &b, w->s2a1Regs) == 0) &&
+                  ((w->s2a1Regs[3] >> 27) == XRING_VC9000D_DEC_MODE_H264_HIGH10) &&
+                  (w->s2a1Regs[353] == 0x08000001u) &&
+                  (w->s2a1Regs[384] == 0x08000004u) &&
+                  (w->s2a1Regs[393] == 0x00200020u) &&
+                  (w->s2a1Regs[395] == 0x00400040u) &&
+                  (xring_vdec_h264_idr_build_vcmd(w->s2a1Regs, b.status_pa, w->s2a1CmdBuf,
+                                                  sizeof(w->s2a1CmdBuf), &cmdBytes) == 0) &&
+                  (cmdBytes == XRING_VDEC_S2A1_VCMD_BYTES) &&
+                  (stdCrc == 0xCBF43926u) &&
+                  (vrc == -11 && vres.status_ok && !vres.all_pass) &&
+                  (n6 > 40u && xring_vcodec_str_contains(line6, "s2a1=PASS") &&
+                   xring_vcodec_str_contains(line6, "match=1"));
+        if (ok) passed++;
+    }
+
+    /* 13. Slice 2A-2: AppleD5500 ABI structs, avcC, Annex-B/AVCC normalizer, ring wrap & result rec */
+    {
+        static const uint8_t kSampleAvcc[] = {
+            0x01u, 0x42u, 0xC0u, 0x1Eu, 0xFFu, 0xE1u, 0x00u, 0x04u,
+            0x67u, 0x42u, 0xC0u, 0x1Eu, 0x01u, 0x00u, 0x04u,
+            0x68u, 0xCEu, 0x3Cu, 0x80u
+        };
+        struct XringD5500AvccInfo ainfo;
+        uint8_t avccOut[64];
+        int arc = xring_d5500_parse_avcc(kSampleAvcc, sizeof(kSampleAvcc), avccOut, sizeof(avccOut), &ainfo);
+
+        /* Ring wrap copy test */
+        uint8_t ringBuf[32];
+        for (uint32_t i = 0u; i < 32u; ++i) ringBuf[i] = static_cast<uint8_t>(0xA0u + i);
+        uint8_t linBuf[12];
+        int rrc = xring_d5500_ring_copy(ringBuf, 32u, 26u, 12u, linBuf, sizeof(linBuf));
+
+        /* AVCC 4-byte length-prefixed -> Annex-B normalizer test */
+        static const uint8_t kAvccFrame[] = {
+            0x00u, 0x00u, 0x00u, 0x03u, 0x65u, 0x88u, 0x84u
+        };
+        size_t normLen = 0u;
+        int nrc = xring_d5500_normalize_au_to_annexb(kAvccFrame, sizeof(kAvccFrame),
+                                                     nullptr, nullptr, 0u, 4u,
+                                                     w->stAuOut, sizeof(w->stAuOut), &normLen);
+
+        struct XringD5500ResultRec rrec;
+        xring_d5500_fill_result_rec(&rrec, 42u, 3u, 0x200u, 0x340u, 0u, 0u);
+        size_t slotOff = 0u;
+        int src = xring_d5500_result_slot_offset(0x4000u, 3u, 0x20000u, &slotOff);
+
+        bool ok = (arc == 0 && ainfo.nal_length_size == 4u && ainfo.sps_count == 1u &&
+                   ainfo.pps_count == 1u && ainfo.annexb_len == 16u) &&
+                  (rrc == 0 && linBuf[0] == 0xBAu && linBuf[5] == 0xBFu && linBuf[6] == 0xA0u && linBuf[11] == 0xA5u) &&
+                  (nrc == 0 && normLen == 7u && w->stAuOut[3] == 1u && w->stAuOut[4] == 0x65u) &&
+                  (rrec.decode_err == 0u && rrec.decrypt_err == 0u && rrec.display_buf_index == 3u &&
+                   rrec.ring_release_offset == 0x200u && rrec.ring_release_size == 0x340u) &&
+                  (src == 0 && slotOff == 0x4000u + 3u * XRING_D5500_RESULT_REC_SIZE);
+        if (ok) passed++;
+    }
+
+    /* 14. Slice 2A-2: H.264 generalized parser + DPB + CABAC QTABLE + SWREG builder */
+    {
+        /* Parse golden 64x64 Baseline IDR slice + validate QTABLE CABAC CRC32 & SWREGs */
+        struct XringH264AuScanResult scan;
+        int scRc = xring_h264_scan_annexb_au(kXringVdecS2a1IdrSliceAnnexB, XRING_VDEC_S2A1_IDR_SLICE_LEN,
+                                             w->stSps, w->stPps, w->stRbsp, &scan);
+        /* Note: kXringVdecS2a1IdrSliceAnnexB is the raw IDR slice NALU; synthesize matching SPS/PPS params */
+        struct XringH264Sps &s0 = w->stSps[0];
+        struct XringH264Pps &p0 = w->stPps[0];
+        memset(&s0, 0, sizeof(s0));
+        memset(&p0, 0, sizeof(p0));
+        s0.valid = true; s0.profile_idc = 66u; s0.chroma_format_idc = 1u;
+        s0.log2_max_frame_num_minus4 = 0u; s0.pic_order_cnt_type = 2u; s0.max_num_ref_frames = 2u;
+        s0.pic_width_in_mbs = 4u; s0.pic_height_in_mbs = 4u; s0.coded_width = 64u; s0.coded_height = 64u;
+        s0.frame_mbs_only_flag = 1u; s0.direct_8x8_inference_flag = 1u;
+        s0.display_width = 64u; s0.display_height = 64u;
+        xring_h264_fill_flat_scaling(&s0.scaling);
+        p0.valid = true; p0.pps_id = 0u; p0.sps_id = 0u;
+        p0.chroma_qp_index_offset = -2; p0.second_chroma_qp_index_offset = -2;
+        p0.deblocking_filter_control_present_flag = 1u;
+        xring_h264_fill_flat_scaling(&p0.scaling);
+
+        int shRc = (scRc == 0)
+                       ? xring_h264_parse_slice_header(scan.slice_nal_hdr,
+                                                       kXringVdecS2a1IdrSliceAnnexB + scan.slice_payload_offset,
+                                                       scan.slice_payload_len,
+                                                       w->stSps, w->stPps, w->stRbsp, sizeof(w->stRbsp), &w->stSh)
+                       : -99;
+        xring_h264_dpb_reset(&w->stDpb, 2u, 3u);
+        int32_t poc0 = xring_h264_compute_poc(&w->stDpb, &s0, &w->stSh);
+        int qtRc = xring_vdec_h264_build_qtable(&w->stDpb, &s0, &p0, poc0, w->stQtable, sizeof(w->stQtable));
+        uint32_t cabacCrc = xring_vdec_crc32(w->stQtable, XRING_H264_CABAC_TABLE_BYTES);
+
+        memset(&w->stFb, 0, sizeof(w->stFb));
+        w->stFb.stream_pa = 0x100002000ULL;
+        w->stFb.stream_len = static_cast<uint32_t>(scan.vcl_stream_len);
+        w->stFb.stream_buf_len = 4096u;
+        w->stFb.qtable_pa = 0x100003000ULL;
+        w->stFb.vert_mv_pa = 0x100004000ULL;
+        w->stFb.aux_edge_pa = 0x100005000ULL;
+        w->stFb.vert_filt_pa = 0x100006000ULL;
+        for (uint32_t k = 0u; k < 3u; ++k) {
+            w->stFb.pool_y_pa[k] = 0x101000000ULL + static_cast<uint64_t>(k) * 0x10000ULL;
+            w->stFb.pool_uv_pa[k] = 0x101004000ULL + static_cast<uint64_t>(k) * 0x10000ULL;
+            w->stFb.pool_dmv_pa[k] = 0x101008000ULL + static_cast<uint64_t>(k) * 0x10000ULL;
+        }
+        w->stFb.cur_dpb_y_pa = w->stFb.pool_y_pa[0];
+        w->stFb.cur_dpb_uv_pa = w->stFb.pool_uv_pa[0];
+        w->stFb.cur_dpb_dmv_pa = w->stFb.pool_dmv_pa[0];
+        w->stFb.ppu_y_pa = 0x102000000ULL;
+        w->stFb.ppu_uv_pa = 0x102004000ULL;
+        w->stFb.ppu_y_stride = 64u;
+        w->stFb.ppu_uv_stride = 64u;
+        w->stFb.status_pa = 0x100001000ULL;
+
+        int brRc = xring_vdec_h264_build_regs(&s0, &p0, &w->stSh, &w->stDpb, &w->stFb, 1u, w->s2a1Regs);
+        xring_h264_dpb_mark_after_decode(&w->stDpb, &s0, &w->stSh, 0u, poc0);
+        uint8_t nextIdx = xring_h264_dpb_pick_free_pool_idx(&w->stDpb);
+
+        bool ok = (scRc == 0 && shRc == 0 && w->stSh.is_idr && w->stSh.refpic_mk_len == 2u &&
+                   w->stSh.poc_length_hw == 0u && qtRc == 0 && cabacCrc == XRING_H264_CABAC_TABLE_CRC32 &&
+                   XRING_H264_QTABLE_SCALE_OFFSET == 0xEF0u &&
+                   brRc == 0 && (w->s2a1Regs[3] >> 27) == XRING_VC9000D_DEC_MODE_H264_HIGH10 &&
+                   (w->s2a1Regs[3] & 0xE0u) == 0u && (w->s2a1Regs[3] & 0x0Cu) == 0x0Cu &&
+                   (w->s2a1Regs[8] & 0xFFFFu) == 0u &&
+                   (w->s2a1Regs[12] & 0xFFFFu) == ((3u << 13) | (4u << 10)) &&
+                   w->s2a1Regs[170] == 0u && w->s2a1Regs[171] == 0u &&
+                   w->s2a1Regs[172] == 0u && w->s2a1Regs[173] == 0u &&
+                   w->s2a1Regs[174] == static_cast<uint32_t>(w->stFb.qtable_pa >> 32) &&
+                   w->s2a1Regs[175] == static_cast<uint32_t>(w->stFb.qtable_pa & 0xFFFFFFFFULL) &&
+                   w->s2a1Regs[176] == 0u && w->s2a1Regs[177] == 0u &&
+                   w->s2a1Regs[297] == 0x00406000u &&
+                   w->s2a1Regs[393] == 0x00200020u && w->stDpb.refs[0].in_use && nextIdx == 1u);
+        if (ok) passed++;
+    }
+
+    /* 15. Mode 6 monotonic dt_us counter wrap guard */
+    {
+        uint32_t dOk = xring_vcodec_safe_dt_us(1000ULL, 1000ULL + 24000ULL, 24000000ULL, 555u);
+        uint32_t dRev = xring_vcodec_safe_dt_us(5000ULL, 4000ULL, 24000000ULL, 350u);
+        uint32_t dHuge = xring_vcodec_safe_dt_us(0ULL, 24000000ULL * 120ULL, 24000000ULL, 450u);
+        uint32_t dZeroF = xring_vcodec_safe_dt_us(0ULL, 100ULL, 0ULL, 250u);
+        if (dOk == 1000u && dRev == 350u && dHuge == 450u && dZeroF == 250u) passed++;
+    }
+
+    /* 16. AppleD5500 default-OFF gate check */
+    {
+        uint32_t en = 1u, pub = 1u, sess = 0u, fok = 0u, ferr = 0u;
+        int32_t lerr = 0;
+        if (&xring_vcodec_d5500_get_stats != nullptr) {
+            xring_vcodec_d5500_get_stats(&en, &pub, &sess, &fok, &ferr, &lerr);
+        } else {
+            en = 0u;
+            pub = 0u;
+        }
+        if (en == 0u && pub == 0u) passed++;
+    }
+
+    /* 17. Slice 2B: HEVC Main 8-bit hvcC, Annex-B VPS/SPS/PPS/Slice, SWREGs, VCMD v1.5.0 & Mode 7 QEMU bypass */
+    {
+        struct XringVcodecPolicy pol7;
+        xring_vcodec_policy_init(&pol7);
+        xring_vcodec_policy_apply(&pol7, XRING_VCODEC_HW_VDEC_HEVC8_IDR, 1u, 0u);
+        bool polOk = (pol7.hw_mode == 7u) && !xring_vcodec_policy_allows_live_hw(&pol7);
+        xring_vcodec_policy_apply(&pol7, XRING_VCODEC_HW_VDEC_HEVC8_IDR, 0u, 0u);
+        polOk = polOk && xring_vcodec_policy_allows_live_hw(&pol7);
+
+        struct XringD5500HvccInfo hi;
+        int hrc = xring_d5500_parse_hvcc(kXringHevc8IdrHvcc, XRING_HEVC8_IDR_HVCC_LEN,
+                                         w->stAuOut, sizeof(w->stAuOut), &hi);
+        struct XringHevcAuScanResult hscan;
+        int scRc = xring_hevc_scan_annexb_au(kXringHevc8IdrAnnexB, XRING_HEVC8_IDR_ANNEXB_LEN,
+                                             w->stHVps, w->stHSps, w->stHPps, &w->stHScratch, &hscan);
+        int shRc = (scRc == 0)
+                       ? xring_hevc_parse_slice_header(hscan.slice_nal_hdr0, hscan.slice_nal_hdr1,
+                                                       kXringHevc8IdrAnnexB + hscan.slice_payload_offset,
+                                                       hscan.slice_payload_len, w->stHSps, w->stHPps,
+                                                       w->stHScratch.rbsp, sizeof(w->stHScratch.rbsp), &w->stHSh)
+                       : -99;
+        const struct XringHevcPps *hp = (shRc == 0) ? &w->stHPps[w->stHSh.pps_id] : nullptr;
+        const struct XringHevcSps *hs = (hp != nullptr) ? &w->stHSps[hp->sps_id] : nullptr;
+        bool ok = polOk && (hrc == 0 && hi.vps_count == 1u && hi.sps_count == 1u && hi.pps_count == 1u &&
+                            hi.bit_depth_luma == 8u) &&
+                  (scRc == 0 && shRc == 0 && hs != nullptr && hs->pic_width == 64u && hs->pic_height == 64u &&
+                   hs->bit_depth_luma == 8u && w->stHSh.is_idr && w->stHSh.hw_skip_bits == 0u);
+        if (ok) {
+            xring_hevc_dpb_reset(&w->stHDpb, 4u);
+            xring_hevc_dpb_prepare_refs(&w->stHDpb, hs, &w->stHSh, 0);
+            int trc = xring_vdec_hevc_build_tile_info(hs, hp, w->stHTile, sizeof(w->stHTile));
+            xring_hevc_pack_scaling_list_dma(&hs->scaling, w->stHScale, sizeof(w->stHScale));
+            memset(&w->stHFb, 0, sizeof(w->stHFb));
+            w->stHFb.stream_pa = 0x100002000ULL; w->stHFb.stream_len = static_cast<uint32_t>(hscan.vcl_stream_len);
+            w->stHFb.stream_buf_len = 4096u; w->stHFb.tile_info_pa = 0x100003000ULL;
+            w->stHFb.scale_list_pa = 0x100004000ULL; w->stHFb.vert_filt_pa = 0x100005000ULL;
+            w->stHFb.sao_filt_pa = 0x100006000ULL; w->stHFb.bsd_ctrl_pa = 0x100007000ULL;
+            w->stHFb.vert_mv_pa = 0x100008000ULL; w->stHFb.aux_edge_pa = 0x100009000ULL;
+            w->stHFb.cur_dpb_y_pa = 0x100010000ULL; w->stHFb.cur_dpb_uv_pa = 0x100014000ULL;
+            w->stHFb.cur_dpb_dmv_pa = 0x100018000ULL; w->stHFb.ppu_y_pa = 0x100020000ULL;
+            w->stHFb.ppu_uv_pa = 0x100024000ULL; w->stHFb.ppu_out_mode = XRING_HEVC_PPU0_OUT_NV12_8BIT;
+            w->stHFb.status_pa = 0x100001000ULL;
+            uint32_t cbytes = 0u;
+            int rrc = xring_vdec_hevc_build_regs(hs, hp, &w->stHSh, &w->stHDpb, &w->stHFb, 1u, w->s2a1Regs);
+            int vrc = (rrc == 0) ? xring_vdec_hevc_build_vcmd(w->s2a1Regs, w->stHFb.status_pa, w->s2a1CmdBuf,
+                                                              sizeof(w->s2a1CmdBuf), &cbytes) : -1;
+            ok = (trc == 0 && w->stHTile[0] == 1u && w->stHTile[1] == 1u &&
+                  rrc == 0 && vrc == 0 && cbytes == XRING_HEVC_VCMD_EXPECTED_BYTES &&
+                  w->s2a1Regs[3] == 0x6000110Cu &&
+                  w->s2a1Regs[58] == 0x00006210u &&
+                  w->s2a1Regs[176] == 0u && w->s2a1Regs[177] == 0u &&
+                  w->s2a1Regs[268] == 0u && w->s2a1Regs[269] == 0u &&
+                  w->s2a1Regs[317] == 0x00001812u &&
+                  w->s2a1Regs[384] == XRING_HEVC_PPU0_SW384_NV12_8BIT);
+        }
+        if (ok) passed++;
+    }
+
+    /* 18. Slice 2B: HEVC Main10 10-bit P010LE SWREGs, P010->NV12 copy, Mode 8 QEMU bypass & diag */
+    {
+        struct XringVcodecPolicy pol8;
+        xring_vcodec_policy_init(&pol8);
+        xring_vcodec_policy_apply(&pol8, XRING_VCODEC_HW_VDEC_HEVC10_IDR, 1u, 0u);
+        bool polOk = (pol8.hw_mode == 8u) && !xring_vcodec_policy_allows_live_hw(&pol8);
+        xring_vcodec_policy_apply(&pol8, 9u, 0u, 0u);
+        polOk = polOk && (pol8.hw_mode == 0u);
+
+        struct XringHevcAuScanResult hscan;
+        int scRc = xring_hevc_scan_annexb_au(kXringHevc10IdrAnnexB, XRING_HEVC10_IDR_ANNEXB_LEN,
+                                             w->stHVps, w->stHSps, w->stHPps, &w->stHScratch, &hscan);
+        int shRc = (scRc == 0)
+                       ? xring_hevc_parse_slice_header(hscan.slice_nal_hdr0, hscan.slice_nal_hdr1,
+                                                       kXringHevc10IdrAnnexB + hscan.slice_payload_offset,
+                                                       hscan.slice_payload_len, w->stHSps, w->stHPps,
+                                                       w->stHScratch.rbsp, sizeof(w->stHScratch.rbsp), &w->stHSh)
+                       : -99;
+        const struct XringHevcPps *hp = (shRc == 0) ? &w->stHPps[w->stHSh.pps_id] : nullptr;
+        const struct XringHevcSps *hs = (hp != nullptr) ? &w->stHSps[hp->sps_id] : nullptr;
+        bool ok = polOk && (scRc == 0 && shRc == 0 && hs != nullptr &&
+                            hs->bit_depth_luma == 10u && hs->bit_depth_chroma == 10u);
+        if (ok) {
+            xring_hevc_dpb_reset(&w->stHDpb, 4u);
+            xring_hevc_dpb_prepare_refs(&w->stHDpb, hs, &w->stHSh, 0);
+            w->stHFb.ppu_out_mode = XRING_HEVC_PPU0_OUT_P010_10BIT;
+            int rrc = xring_vdec_hevc_build_regs(hs, hp, &w->stHSh, &w->stHDpb, &w->stHFb, 1u, w->s2a1Regs);
+            struct XringVcodecDiagSnap s8;
+            memset(&s8, 0, sizeof(s8));
+            s8.hw_mode = 8u; s8.vdec_display_preserved = true;
+            s8.s2b_ran = true; s8.s2b_mode = 8u; s8.s2b_pass = true; s8.s2b_crc_match = true;
+            s8.s2b_full_crc32 = XRING_HEVC10_IDR_P010_CRC32;
+            char line8[384];
+            size_t n8 = xring_vcodec_format_diag_line(&s8, line8, sizeof(line8));
+            ok = (rrc == 0 &&
+                  w->s2a1Regs[3] == 0x6000110Cu &&
+                  w->s2a1Regs[58] == 0x00006210u &&
+                  w->s2a1Regs[176] == 0u && w->s2a1Regs[177] == 0u &&
+                  w->s2a1Regs[268] == 0u && w->s2a1Regs[269] == 0u &&
+                  w->s2a1Regs[317] == 0x00001812u &&
+                  ((w->s2a1Regs[8] >> 4) & 0xFu) == 0xAu &&
+                  w->s2a1Regs[314] == ((320u << 16) | 320u) &&
+                  w->s2a1Regs[384] == 0x08040004u &&
+                  w->s2a1Regs[384] == XRING_HEVC_PPU0_SW384_P010_10BIT &&
+                  w->s2a1Regs[391] == ((128u << 16) | 128u) &&
+                  xring_d5500_fourcc_is_10bit_p010(XRING_D5500_FOURCC_X420) &&
+                  n8 > 40u && xring_vcodec_str_contains(line8, "s2b8=PASS"));
+        }
+        if (ok) passed++;
+    }
+
+    /* 19. v2.4 Two-Tier VC9000D/VCMD Fault Recovery (Case A soft reset + Case B hard power cycle) */
+    {
+        w->plat.gate0TrapViolated = false;
+        w->plat.media1OffVoted = false;
+        w->plat.m1VdecClksOn = false;
+        w->plat.m1AxifeOn = false;
+        w->plat.m1Rst0WhileTbu0Linked = 0u;
+        w->plat.m1DpuMaskTouched = 0u;
+        w->plat.m1VcdSw1 = 0u;
+        w->plat.m1VcmdResets = 0u;
+        w->plat.m1SmmuBypassCalls = 0u;
+
+        struct XringVcodecVdecPmOps vops;
+        memset(&vops, 0, sizeof(vops));
+        vops.media1_crg_rd32 = stM1CrgRd;
+        vops.media1_crg_wr32 = stM1CrgWr;
+        vops.xsp_regulator   = stM1XspReg;
+        vops.smmu_tbu0_ctrl  = stTbu0;
+        vops.axife_ctrl      = stM1Axife;
+        vops.udelay_fn       = stM1Udelay;
+
+        struct XringVcodecVdecRecoverOps rops;
+        memset(&rops, 0, sizeof(rops));
+        rops.vcmd_abort         = stM1VcmdAbort;
+        rops.vcmd_reset         = stM1VcmdReset;
+        rops.vcd_rd32           = stM1VcdRd32;
+        rops.vcd_wr32           = stM1VcdWr32;
+        rops.smmu_enable_bypass = stM1SmmuBypass;
+        rops.udelay_fn          = stM1Udelay;
+        rops.abort_poll_limit   = 32u;
+
+        struct XringVcodecVdecRecoverResult resSoft;
+        struct XringVcodecVdecRecoverResult resAbort;
+        struct XringVcodecVdecRecoverResult resHard;
+
+        bool ok = (xring_vcodec_vdec_pm_init(&w->vdecFsm, &vops, &w->plat, true) == 0) &&
+                  (xring_vcodec_vdec_pm_power_on(&w->vdecFsm) == 0) &&
+                  w->plat.tbu0On && w->plat.m1AxifeOn;
+
+        /* Case 1: Clean VCMD END + VC9000D DEC_ERROR_INT (sw1=0x00010100, DEC_E=0) -> VCMD reset ONLY */
+        if (ok) {
+            w->plat.m1VcdSw1 = 0u;
+            int rA = xring_vcodec_vdec_recover_fault(&w->vdecFsm, &rops, &w->plat,
+                                                     XRING_VCODEC_VCMD_IRQ_END,
+                                                     XRING_VCODEC_VCD_SW1_DEC_ERROR_INT | XRING_VCODEC_VCD_SW1_DEC_IRQ,
+                                                     0u, &resSoft);
+            ok = (rA == 0 &&
+                  resSoft.action == XRING_VCODEC_FAULT_SOFT_VCMD_RESET &&
+                  !resSoft.vcmd_aborted && !resSoft.vcd_aborted &&
+                  !resSoft.axife_flushed && !resSoft.power_cycled &&
+                  resSoft.vcmd_reset_count == 1u &&
+                  w->plat.tbu0On && w->plat.m1AxifeOn &&
+                  w->plat.m1Rst0WhileTbu0Linked == 0u &&
+                  w->plat.m1DpuMaskTouched == 0u &&
+                  !w->plat.media1OffVoted);
+        }
+
+        /* Case 2A: Timeout (irq=0) with clean VCMD/VCD abort & AXIFEFlush -> soft VCMD reset + AXIFEEnable */
+        if (ok) {
+            w->plat.m1VcdSw1 = XRING_VCODEC_VCD_SW1_DEC_E;
+            int r2a = xring_vcodec_vdec_recover_fault(&w->vdecFsm, &rops, &w->plat,
+                                                      0u, 0xDEADBEEFu,
+                                                      XRING_VCODEC_VCD_SW1_DEC_E, &resAbort);
+            ok = (r2a == 0 &&
+                  resAbort.action == XRING_VCODEC_FAULT_HARD_POWER_CYCLE &&
+                  resAbort.vcmd_aborted && resAbort.vcmd_abort_idle &&
+                  resAbort.vcd_aborted && resAbort.vcd_abort_cleared &&
+                  resAbort.axife_flushed && resAbort.axife_flush_rc == 0 &&
+                  !resAbort.power_cycled && resAbort.axife_enable_rc == 0 &&
+                  resAbort.vcmd_reset_count == 1u &&
+                  w->plat.tbu0On && w->plat.m1AxifeOn &&
+                  w->plat.m1SmmuBypassCalls == 0u &&
+                  w->plat.m1Rst0WhileTbu0Linked == 0u &&
+                  w->plat.m1DpuMaskTouched == 0u &&
+                  !w->plat.media1OffVoted);
+        }
+
+        /* Case 2B: VCMD BUS_ERR -> full xring_vdec_reset ordered power-domain cycle */
+        if (ok) {
+            w->plat.m1VcdSw1 = XRING_VCODEC_VCD_SW1_DEC_E;
+            int rB = xring_vcodec_vdec_recover_fault(&w->vdecFsm, &rops, &w->plat,
+                                                     XRING_VCODEC_VCMD_IRQ_BUS_ERR, 0xDEADBEEFu,
+                                                     XRING_VCODEC_VCD_SW1_DEC_E, &resHard);
+            ok = (rB == 0 &&
+                  resHard.action == XRING_VCODEC_FAULT_HARD_POWER_CYCLE &&
+                  resHard.vcmd_aborted && resHard.vcd_aborted && resHard.vcd_abort_cleared &&
+                  resHard.axife_flushed && resHard.power_cycled &&
+                  resHard.power_off_rc == 0 && resHard.power_on_rc == 0 &&
+                  resHard.smmu_bypass_rc == XRING_MSMMU_OK && resHard.tbu0_relink_rc == 0 &&
+                  resHard.axife_enable_rc == 0 && resHard.vcmd_reset_count == 1u &&
+                  w->plat.tbu0On && w->plat.m1AxifeOn &&
+                  w->plat.m1SmmuBypassCalls == 1u &&
+                  w->plat.m1Rst0WhileTbu0Linked == 0u &&
+                  w->plat.m1DpuMaskTouched == 0u &&
+                  !w->plat.gate0TrapViolated &&
+                  !w->plat.media1OffVoted);
+        }
+
+        (void)xring_vcodec_vdec_pm_power_off(&w->vdecFsm);
+        if (ok) passed++;
+    }
+
+    /* 20. v2.5 AVCC/HVCC 00 00 01 XX (256..511 B) Normalizer Clash Fix & Annex-B Preservation */
+    {
+        size_t olen = 0u;
+        bool ok = true;
+
+        /* 20a. 349 B (00 00 01 5D) H.264 CABAC P-slice AVCC frame -> exact 00 00 00 01 41 ... */
+        w->stAuIn[0] = 0u; w->stAuIn[1] = 0u; w->stAuIn[2] = 1u; w->stAuIn[3] = 0x5Du;
+        w->stAuIn[4] = 0x41u; w->stAuIn[5] = 0x9Au;
+        for (uint32_t k = 2u; k < 349u; ++k) w->stAuIn[4u + k] = static_cast<uint8_t>(0x30u + (k & 0x3Fu));
+        ok = ok && (xring_d5500_normalize_au_to_annexb(w->stAuIn, 353u, nullptr, nullptr, 0u, 4u,
+                                                       w->stAuOut, sizeof(w->stAuOut), &olen) == 0) &&
+             (olen == 353u) &&
+             (w->stAuOut[0] == 0u && w->stAuOut[1] == 0u && w->stAuOut[2] == 0u && w->stAuOut[3] == 1u) &&
+             (w->stAuOut[4] == 0x41u && w->stAuOut[5] == 0x9Au);
+        if (ok) {
+            struct XringH264AuScanResult h264Scan;
+            ok = (xring_h264_scan_annexb_au(w->stAuOut, olen, w->stSps, w->stPps, w->stRbsp, &h264Scan) == 0) &&
+                 h264Scan.has_vcl_slice && (h264Scan.slice_nal_hdr == 0x41u);
+        }
+
+        /* 20b. 483 B (00 00 01 E3) HEVC Crop P-slice HVCC frame -> exact 00 00 00 01 02 01 ... */
+        if (ok) {
+            w->stAuIn[0] = 0u; w->stAuIn[1] = 0u; w->stAuIn[2] = 1u; w->stAuIn[3] = 0xE3u;
+            w->stAuIn[4] = 0x02u; w->stAuIn[5] = 0x01u;
+            for (uint32_t k = 2u; k < 483u; ++k) w->stAuIn[4u + k] = static_cast<uint8_t>(0x10u + (k & 0x3Fu));
+            olen = 0u;
+            ok = (xring_d5500_normalize_au_to_annexb(w->stAuIn, 487u, nullptr, nullptr, 0u, 4u,
+                                                     w->stAuOut, sizeof(w->stAuOut), &olen) == 0) &&
+                 (olen == 487u) &&
+                 (w->stAuOut[0] == 0u && w->stAuOut[1] == 0u && w->stAuOut[2] == 0u && w->stAuOut[3] == 1u) &&
+                 (w->stAuOut[4] == 0x02u && w->stAuOut[5] == 0x01u);
+            if (ok) {
+                struct XringHevcAuScanResult hevcScan;
+                ok = (xring_hevc_scan_annexb_au(w->stAuOut, olen, w->stHVps, w->stHSps, w->stHPps,
+                                                &w->stHScratch, &hevcScan) == 0) &&
+                     hevcScan.has_vcl && (hevcScan.slice_nal_hdr0 == 0x02u) && (hevcScan.slice_nal_hdr1 == 0x01u);
+            }
+        }
+
+        /* 20c. Genuine 3-byte Annex-B at clash length 361 B (00 00 01 65 88 ...) preserved verbatim */
+        if (ok) {
+            w->stAuIn[0] = 0u; w->stAuIn[1] = 0u; w->stAuIn[2] = 1u; w->stAuIn[3] = 0x65u; w->stAuIn[4] = 0x88u;
+            for (uint32_t k = 5u; k < 361u; ++k) w->stAuIn[k] = static_cast<uint8_t>(k & 0xFFu);
+            olen = 0u;
+            ok = (xring_d5500_normalize_au_to_annexb(w->stAuIn, 361u, nullptr, nullptr, 0u, 4u,
+                                                     w->stAuOut, sizeof(w->stAuOut), &olen) == 0) &&
+                 (olen == 361u) &&
+                 (w->stAuOut[2] == 1u && w->stAuOut[3] == 0x65u && w->stAuOut[4] == 0x88u);
+        }
+
+        if (ok) passed++;
+    }
+
+    /* 21. v2.6 H.264/HEVC B-Frame Reflist (L0/L1 + Swap), HEVC StFoll NumPocTotalCurr & Boot-Default Policy */
+    {
+        bool ok = true;
+
+        /* 21a. H.264 B-slice POC-ordered L0/L1 (past+future AND all-past 8.2.4.2.4 L1 swap) + mirror regs */
+        uint8_t bl0[XRING_H264_MAX_DPB_REFS];
+        uint8_t bl1[XRING_H264_MAX_DPB_REFS];
+        xring_h264_dpb_reset(&w->stDpb, 4u, 6u);
+        w->stDpb.refs[0].in_use = true; w->stDpb.refs[0].poc = 0; w->stDpb.refs[0].pool_idx = 0u;
+        w->stDpb.refs[1].in_use = true; w->stDpb.refs[1].poc = 8; w->stDpb.refs[1].pool_idx = 1u;
+        xring_h264_build_b_init_reflists(&w->stDpb, 4, bl0, bl1);
+        xring_h264_set_binit_rlist(w->s2a1Regs, bl0, bl1);
+        ok = ok && (bl0[0] == 0u && bl0[1] == 1u) && (bl1[0] == 1u && bl1[1] == 0u) &&
+             ((w->s2a1Regs[14] & 0x3FFu) == (0u | (1u << 5))) &&
+             (w->s2a1Regs[14] == w->s2a1Regs[42]);
+        /* All-past refs -> L1[0]/L1[1] swap */
+        xring_h264_build_b_init_reflists(&w->stDpb, 12, bl0, bl1);
+        ok = ok && (bl0[0] == 1u && bl0[1] == 0u) && (bl1[0] == 0u && bl1[1] == 1u);
+
+        /* 21b. HEVC StFoll > 0 -> swreg[4][4:0] == max(NumPocTotalCurr,1) == 2 (NOT ref_count=3!) */
+        if (ok) {
+            memset(&w->stHSps[0], 0, sizeof(w->stHSps[0]));
+            memset(&w->stHPps[0], 0, sizeof(w->stHPps[0]));
+            memset(&w->stHSh, 0, sizeof(w->stHSh));
+            w->stHSps[0].valid = true; w->stHSps[0].pic_width = 128u; w->stHSps[0].pic_height = 96u;
+            w->stHSps[0].display_width = 128u; w->stHSps[0].display_height = 96u;
+            w->stHSps[0].chroma_format_idc = 1u; w->stHSps[0].bit_depth_luma = 8u; w->stHSps[0].bit_depth_chroma = 8u;
+            w->stHSps[0].log2_max_poc_lsb = 8u; w->stHSps[0].log2_min_cb_size = 3u; w->stHSps[0].log2_max_cb_size = 6u;
+            w->stHSps[0].log2_min_tb_size = 2u; w->stHSps[0].log2_max_tb_size = 5u;
+            w->stHPps[0].valid = true; w->stHPps[0].sps_id = 0u; w->stHPps[0].init_qp = 26u;
+            w->stHPps[0].num_ref_idx_l0_default_active = 1u; w->stHPps[0].num_ref_idx_l1_default_active = 1u;
+            xring_hevc_dpb_reset(&w->stHDpb, 6u);
+            w->stHDpb.slots[0].in_use = true; w->stHDpb.slots[0].poc = 0; w->stHDpb.slots[0].pool_idx = 0u;
+            w->stHDpb.slots[1].in_use = true; w->stHDpb.slots[1].poc = 4; w->stHDpb.slots[1].pool_idx = 1u;
+            w->stHDpb.slots[2].in_use = true; w->stHDpb.slots[2].poc = 2; w->stHDpb.slots[2].pool_idx = 2u;
+            w->stHSh.nal_unit_type = 0u;
+            w->stHSh.slice_type = XRING_HEVC_SLICE_B;
+            w->stHSh.active_st_rps.num_neg_pics = 1u;
+            w->stHSh.active_st_rps.delta_poc_s0[0] = -1; w->stHSh.active_st_rps.used_s0[0] = 1u;
+            w->stHSh.active_st_rps.num_pos_pics = 2u;
+            w->stHSh.active_st_rps.delta_poc_s1[0] = +1; w->stHSh.active_st_rps.used_s1[0] = 1u;
+            w->stHSh.active_st_rps.delta_poc_s1[1] = +3; w->stHSh.active_st_rps.used_s1[1] = 0u;
+            xring_hevc_dpb_prepare_refs(&w->stHDpb, &w->stHSps[0], &w->stHSh, 1);
+            w->stHFb.ppu_out_mode = XRING_HEVC_PPU0_OUT_NV12_8BIT;
+            int rrc = xring_vdec_hevc_build_regs(&w->stHSps[0], &w->stHPps[0], &w->stHSh,
+                                                 &w->stHDpb, &w->stHFb, 1u, w->s2a1Regs);
+            ok = (rrc == 0 && w->stHDpb.ref_count == 3u && w->stHDpb.num_poc_total_curr == 2u &&
+                  (w->s2a1Regs[4] & 0x1Fu) == 2u &&
+                  w->stHDpb.ref_pic_list0[0] == 0u && w->stHDpb.ref_pic_list1[0] == 2u);
+        }
+
+        /* 21c. Boot-default vcodec.d5500=1 (!isQemu) truth table */
+        ok = ok &&
+             (xring_d5500_boot_default_enable(false, 0u, 0u) == 1u) &&
+             (xring_d5500_boot_default_enable(true,  0u, 0u) == 0u) &&
+             (xring_d5500_boot_default_enable(true,  1u, 0u) == 1u) &&
+             (xring_d5500_boot_default_enable(false, 0u, 1u) == 0u) &&
+             (xring_d5500_boot_default_enable(true,  1u, 1u) == 0u);
+
+        if (ok) passed++;
+    }
+
     kernelDmaReleaseAll(&w->dmaPool);
     IOFreeData(w, sizeof(VcodecSelftestWork));
 
     if (passedOut) *passedOut = passed;
-    return (passed == 10u) ? 0 : -2;
+    return (passed == 21u) ? 0 : -2;
 }
+
+/* ============================================================================
+ * Persistent Refcounted VC9000D Hardware Session Bridge for AppleD5500
+ * ============================================================================ */
+
+static LiveVdecHwState *gD5500VdecHw = nullptr;
+static uint32_t gD5500VdecRefCount = 0u;
+static uint32_t gD5500VcdId = 0u;
+static uint32_t gD5500VcdBld = 0u;
 
 } // namespace
 
@@ -2416,7 +3829,7 @@ int xring_vcodec_selftest(uint32_t *passed_out)
 
     uint32_t passed = 0u;
     int rc = runKernelVcodecSelftest(&passed);
-    uint32_t ok = (rc == 0 && passed == 10u) ? 1u : 0u;
+    uint32_t ok = (rc == 0 && passed == 21u) ? 1u : 0u;
     __atomic_store_n(&xring_vcodec_selftest_ok, ok, __ATOMIC_RELEASE);
     if (passed_out) {
         *passed_out = passed;
@@ -2430,10 +3843,12 @@ int xring_vcodec_boot_init(void)
     if (lk) IOLockLock(lk);
 
     xring_vcodec_policy_init(&gPolicy);
-    uint32_t argHw = 0u, argQemu = 0u;
+    uint32_t argHw = 0u, argQemu = 0u, argD5500Val = 0u;
     (void)PE_parse_boot_argn("vcodec-hw", &argHw, sizeof(argHw));
+    bool hasD5500Arg = PE_parse_boot_argn("vcodec-d5500", &argD5500Val, sizeof(argD5500Val));
     (void)PE_parse_boot_argn("violin_qemu", &argQemu, sizeof(argQemu));
     gIsQemu = (argQemu != 0u) ? 1u : 0u;
+    uint32_t effD5500 = xring_d5500_boot_default_enable(hasD5500Arg, argD5500Val, gIsQemu);
     gBootArgsParsed = true;
     xring_vcodec_policy_apply(&gPolicy, argHw, argQemu, 0u);
     __atomic_store_n(&violin_knob_vcodec_hw, gPolicy.hw_mode, __ATOMIC_RELEASE);
@@ -2458,6 +3873,18 @@ int xring_vcodec_boot_init(void)
             if (runLiveMode5VdecVcmdDmaLocked() == 0) {
                 gActiveMode = XRING_VCODEC_HW_VDEC_VCMD_DMA;
             }
+        } else if (gPolicy.hw_mode == XRING_VCODEC_HW_VDEC_H264_IDR) {
+            if (runLiveMode6VdecH264IdrLocked() == 0) {
+                gActiveMode = XRING_VCODEC_HW_VDEC_H264_IDR;
+            }
+        } else if (gPolicy.hw_mode == XRING_VCODEC_HW_VDEC_HEVC8_IDR) {
+            if (runLiveModeHevcIdrLocked(false) == 0) {
+                gActiveMode = XRING_VCODEC_HW_VDEC_HEVC8_IDR;
+            }
+        } else if (gPolicy.hw_mode == XRING_VCODEC_HW_VDEC_HEVC10_IDR) {
+            if (runLiveModeHevcIdrLocked(true) == 0) {
+                gActiveMode = XRING_VCODEC_HW_VDEC_HEVC10_IDR;
+            }
         }
     }
 
@@ -2467,8 +3894,12 @@ int xring_vcodec_boot_init(void)
     uint32_t mmio = __atomic_load_n(&gHwMmioTouches, __ATOMIC_RELAXED);
     if (lk) IOLockUnlock(lk);
 
-    kprintf("[XRING_VCODEC] init mode=%u qemu=%u m1disp=1 smcC00=%u mmio=%u\n",
-            mode, qemu, smcBlk, mmio);
+    if (&xring_vcodec_d5500_boot_hook != nullptr) {
+        xring_vcodec_d5500_boot_hook(effD5500, qemu);
+    }
+
+    kprintf("[XRING_VCODEC] init mode=%u qemu=%u d5500=%u m1disp=1 smcC00=%u mmio=%u\n",
+            mode, qemu, effD5500, smcBlk, mmio);
     return 0;
 }
 
@@ -2479,7 +3910,7 @@ int xring_vcodec_apply_runtime_knob(void)
     ensureBootArgsParsedLocked();
 
     uint32_t req = __atomic_load_n(&violin_knob_vcodec_hw, __ATOMIC_ACQUIRE);
-    if (req > static_cast<uint32_t>(XRING_VCODEC_HW_VDEC_VCMD_DMA)) {
+    if (req > static_cast<uint32_t>(XRING_VCODEC_HW_VDEC_HEVC10_IDR)) {
         req = 0u;
         __atomic_store_n(&violin_knob_vcodec_hw, 0u, __ATOMIC_RELEASE);
     }
@@ -2514,6 +3945,18 @@ int xring_vcodec_apply_runtime_knob(void)
         teardownLiveBridgeLocked();
         rc = runLiveMode5VdecVcmdDmaLocked();
         gActiveMode = (rc == 0) ? 5u : 0u;
+    } else if (req == static_cast<uint32_t>(XRING_VCODEC_HW_VDEC_H264_IDR)) {
+        teardownLiveBridgeLocked();
+        rc = runLiveMode6VdecH264IdrLocked();
+        gActiveMode = (rc == 0) ? 6u : 0u;
+    } else if (req == static_cast<uint32_t>(XRING_VCODEC_HW_VDEC_HEVC8_IDR)) {
+        teardownLiveBridgeLocked();
+        rc = runLiveModeHevcIdrLocked(false);
+        gActiveMode = (rc == 0) ? 7u : 0u;
+    } else if (req == static_cast<uint32_t>(XRING_VCODEC_HW_VDEC_HEVC10_IDR)) {
+        teardownLiveBridgeLocked();
+        rc = runLiveModeHevcIdrLocked(true);
+        gActiveMode = (rc == 0) ? 8u : 0u;
     }
 
     if (lk) IOLockUnlock(lk);
@@ -2560,9 +4003,39 @@ size_t xring_vcodec_format_diag(char *out, size_t cap)
     snap.vcd_hw_id = gLastVcdId;
     snap.vcd_build_id = gLastVcdBuildId;
     snap.vdec_dma_mode = gLastVdecDmaMode;
+    snap.s2a1_ran = gS2a1Ran;
+    snap.s2a1_pass = gS2a1Pass;
+    snap.s2a1_crc_match = gS2a1CrcMatch;
+    snap.s2a1_dec_swreg1 = gS2a1DecSwreg1;
+    snap.s2a1_y_crc32 = gS2a1YCrc32;
+    snap.s2a1_uv_crc32 = gS2a1UvCrc32;
+    snap.s2a1_nv12_crc32 = gS2a1Nv12Crc32;
+    snap.s2a1_dt_us = gS2a1DtUs;
+    snap.s2a1_err = gS2a1Err;
+    snap.s2b_ran = gS2bRan;
+    snap.s2b_mode = gS2bMode;
+    snap.s2b_pass = gS2bPass;
+    snap.s2b_crc_match = gS2bCrcMatch;
+    snap.s2b_dec_swreg1 = gS2bDecSwreg1;
+    snap.s2b_y_crc32 = gS2bYCrc32;
+    snap.s2b_uv_crc32 = gS2bUvCrc32;
+    snap.s2b_full_crc32 = gS2bFullCrc32;
+    snap.s2b_dt_us = gS2bDtUs;
+    snap.s2b_err = gS2bErr;
     if (lk) IOLockUnlock(lk);
 
-    return xring_vcodec_format_diag_line(&snap, out, cap);
+    size_t n = xring_vcodec_format_diag_line(&snap, out, cap);
+    if (out && cap > 0u && n + 64u < cap && &xring_vcodec_d5500_get_stats != nullptr) {
+        uint32_t en = 0u, pub = 0u, sess = 0u, fok = 0u, ferr = 0u;
+        int32_t lerr = 0;
+        xring_vcodec_d5500_get_stats(&en, &pub, &sess, &fok, &ferr, &lerr);
+        int extra = snprintf(out + n, cap - n, " d5500=en:%u,pub:%u,sess:%u,ok:%u,err:%u,lerr:%d",
+                             en, pub, sess, fok, ferr, lerr);
+        if (extra > 0 && static_cast<size_t>(extra) < (cap - n)) {
+            n += static_cast<size_t>(extra);
+        }
+    }
+    return n;
 }
 
 int xring_vcodec_vt_hw_ready(void)
@@ -2718,6 +4191,264 @@ void xring_vcodec_get_hw_stats(uint32_t *out_mode,
     if (out_jobs_done) *out_jobs_done = gHwJobsCompleted;
     if (out_smc_blocked) *out_smc_blocked = __atomic_load_n(&gSmcC00Blocked, __ATOMIC_RELAXED);
     if (lk) IOLockUnlock(lk);
+}
+
+uint32_t xring_vcodec_is_qemu(void)
+{
+    IOLock *lk = ensureVcodecLock();
+    if (lk) IOLockLock(lk);
+    ensureBootArgsParsedLocked();
+    uint32_t q = gIsQemu;
+    if (lk) IOLockUnlock(lk);
+    return q;
+}
+
+int xring_vcodec_d5500_hw_acquire(uint32_t *out_vcd_id, uint32_t *out_vcd_bld)
+{
+    IOLock *lk = ensureVcodecLock();
+    if (lk) IOLockLock(lk);
+    ensureBootArgsParsedLocked();
+    if (gIsQemu != 0u) {
+        if (lk) IOLockUnlock(lk);
+        return -100;
+    }
+    if (gD5500VdecHw != nullptr && gD5500VdecRefCount > 0u) {
+        gD5500VdecRefCount++;
+        if (out_vcd_id)  *out_vcd_id  = gD5500VcdId;
+        if (out_vcd_bld) *out_vcd_bld = gD5500VcdBld;
+        if (lk) IOLockUnlock(lk);
+        return 0;
+    }
+
+    auto *hw = reinterpret_cast<LiveVdecHwState *>(IOMallocZeroData(sizeof(LiveVdecHwState)));
+    if (!hw) {
+        if (lk) IOLockUnlock(lk);
+        return -1;
+    }
+    if (!mapLiveVdecWindows(hw)) {
+        unmapLiveVdecWindows(hw);
+        IOFreeData(hw, sizeof(LiveVdecHwState));
+        if (lk) IOLockUnlock(lk);
+        return -2;
+    }
+
+    struct XringVcodecVdecPmOps pmOps;
+    fillLiveVdecPmOps(&pmOps);
+    int rc = xring_vcodec_vdec_pm_init(&hw->pmFsm, &pmOps, hw, true);
+    if (rc == 0) {
+        rc = xring_vcodec_vdec_pm_power_on(&hw->pmFsm);
+    }
+    if (rc != 0) {
+        unmapLiveVdecWindows(hw);
+        IOFreeData(hw, sizeof(LiveVdecHwState));
+        if (lk) IOLockUnlock(lk);
+        return rc;
+    }
+
+    uint32_t vcmdId = winRd32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_HW_ID);
+    uint32_t vcdId  = winRd32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_MAIN + XRING_VCODEC_VCD_REG_HW_ID);
+    uint32_t syn50  = winRd32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_MAIN + XRING_VCODEC_VCD_SWREG_SYNTH_CFG * 4u);
+    uint32_t bld309 = winRd32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_MAIN + XRING_VCODEC_VCD_SWREG_BUILD_ID * 4u);
+    struct XringVcodecVcmdIdInfo vcmdInfo;
+    struct XringVcodecVcdHwIdInfo vcdInfo;
+    (void)xring_vcodec_decode_vcmd_hw_id(vcmdId, &vcmdInfo);
+    (void)xring_vcodec_decode_vcd_hw_id(vcdId, &vcdInfo);
+    if (!vcmdInfo.valid || !vcdInfo.valid || ((syn50 & (1u << 20)) == 0u)) {
+        (void)xring_vcodec_vdec_pm_power_off(&hw->pmFsm);
+        unmapLiveVdecWindows(hw);
+        IOFreeData(hw, sizeof(LiveVdecHwState));
+        if (lk) IOLockUnlock(lk);
+        return -4;
+    }
+
+    struct XringMsmmuHwOps hops = { liveVdecSmmuRd32, liveVdecSmmuWr32, liveVdecSmmuWr64 };
+    if (hw->pmFsm.tbu0_linked) {
+        (void)liveVdecTbu0Ctrl(hw, false, 2u, 3u, 0u);
+        hw->pmFsm.tbu0_linked = false;
+    }
+    int bpRc = xring_msmmu_hw_enable_bypass(&hops, hw, 10000u);
+    int tbuRc = (bpRc == XRING_MSMMU_OK) ? liveVdecTbu0Ctrl(hw, true, 2u, 3u, 1u) : -1;
+    if (tbuRc == 0) {
+        hw->pmFsm.tbu0_linked = true;
+    }
+    if (bpRc != XRING_MSMMU_OK || tbuRc != 0) {
+        (void)xring_vcodec_vdec_pm_power_off(&hw->pmFsm);
+        unmapLiveVdecWindows(hw);
+        IOFreeData(hw, sizeof(LiveVdecHwState));
+        if (lk) IOLockUnlock(lk);
+        return -5;
+    }
+
+    gD5500VdecHw = hw;
+    gD5500VdecRefCount = 1u;
+    gD5500VcdId = vcdId;
+    gD5500VcdBld = bld309;
+    gLastVcmdId = vcmdId;
+    gLastVcdId = vcdId;
+    gLastVcdBuildId = bld309;
+    if (out_vcd_id)  *out_vcd_id  = vcdId;
+    if (out_vcd_bld) *out_vcd_bld = bld309;
+    if (lk) IOLockUnlock(lk);
+    kprintf("[XRING_D5500] HW acquired vcmd=0x%08x vcd=0x%08x bld=0x%08x syn50=0x%08x\n",
+            vcmdId, vcdId, bld309, syn50);
+    return 0;
+}
+
+static int liveVdecVcmdAbortCb(void *ctx)
+{
+    auto *hw = reinterpret_cast<LiveVdecHwState *>(ctx);
+    return abortLiveVdecVcmd(hw);
+}
+
+static void liveVdecVcmdResetCb(void *ctx)
+{
+    auto *hw = reinterpret_cast<LiveVdecHwState *>(ctx);
+    if (hw) resetLiveVdecVcmd(hw);
+}
+
+static uint32_t liveVdecVcdRd32Cb(void *ctx, uint32_t regOff)
+{
+    auto *hw = reinterpret_cast<LiveVdecHwState *>(ctx);
+    if (!hw || !hw->vdec0.va) return 0u;
+    return winRd32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_MAIN + regOff);
+}
+
+static void liveVdecVcdWr32Cb(void *ctx, uint32_t regOff, uint32_t val)
+{
+    auto *hw = reinterpret_cast<LiveVdecHwState *>(ctx);
+    if (!hw || !hw->vdec0.va) return;
+    winWr32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_MAIN + regOff, val);
+}
+
+static int liveVdecSmmuBypassCb(void *ctx)
+{
+    auto *hw = reinterpret_cast<LiveVdecHwState *>(ctx);
+    if (!hw) return -1;
+    struct XringMsmmuHwOps hops = { liveVdecSmmuRd32, liveVdecSmmuWr32, liveVdecSmmuWr64 };
+    return xring_msmmu_hw_enable_bypass(&hops, hw, 10000u);
+}
+
+int xring_vcodec_d5500_hw_exec_vcmd(uint64_t cmd_pa, uint32_t cmd_bytes,
+                                    uint64_t status_pa, uint32_t *status_va,
+                                    uint32_t *out_sw1, uint32_t *out_irq,
+                                    uint32_t *out_cycles, uint32_t *out_dt_us)
+{
+    (void)status_pa;
+    if (cmd_pa == 0ULL || cmd_bytes < 8u || (cmd_bytes & 7u) != 0u || !status_va) {
+        return -1;
+    }
+    IOLock *lk = ensureVcodecLock();
+    if (lk) IOLockLock(lk);
+    if (gIsQemu != 0u || !gD5500VdecHw || gD5500VdecRefCount == 0u) {
+        if (lk) IOLockUnlock(lk);
+        return -2;
+    }
+
+    LiveVdecHwState *hw = gD5500VdecHw;
+    resetLiveVdecVcmd(hw);
+    winWr32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_CONTROL, 0x0u);
+    winWr32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_INT_CTL, 0x5Fu);
+    winWr32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_TIMEOUT, 0x80000000u | 50000000u);
+    winWr32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_AXI_CFG, 0x00100000u);
+    winWr32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_EXE_ADDR_LSB,
+            static_cast<uint32_t>(cmd_pa & 0xFFFFFFFFULL));
+    winWr32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_EXE_ADDR_MSB,
+            static_cast<uint32_t>(cmd_pa >> 32));
+    winWr32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_EXE_LENGTH, cmd_bytes / 8u);
+    winWr32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_EXE_ID, 0u);
+    winWr32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_RDY_CNT, 1u);
+
+    uint64_t t0 = arm64ReadCntpct();
+    uint64_t frq = arm64ReadCntfrq();
+    winWr32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_CONTROL, 0x1u);
+    gHwJobsSubmitted++;
+
+    uint32_t irqStat = 0u;
+    uint32_t polls = 0u;
+    for (polls = 0u; polls < 2000u; ++polls) {
+        irqStat = winRd32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_INT_STATUS);
+        if ((irqStat & 0x1Fu) != 0u) {
+            winWr32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_INT_STATUS, irqStat & 0x1Fu);
+            break;
+        }
+        IODelay(50u);
+    }
+    uint64_t t1 = arm64ReadCntpct();
+    uint32_t dtUs = xring_vcodec_safe_dt_us(t0, t1, frq, polls * 50u);
+
+    uint32_t liveSw1 = winRd32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_MAIN + XRING_VCODEC_VCD_REG_INTERRUPT);
+    arm64CacheInvalPoC(nullptr, status_va, 256u);
+    uint32_t sw1 = status_va[1];
+    uint32_t cyc = status_va[7];
+
+    enum XringVcodecVdecFaultAction preAct = xring_vcodec_vdec_classify_fault(irqStat, sw1, liveSw1);
+    if (preAct == XRING_VCODEC_FAULT_HARD_POWER_CYCLE) {
+        uint32_t wst = winRd32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_WORK_STATE);
+        uint32_t cmd = winRd32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_CMD_EXE);
+        uint32_t ar  = winRd32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_AXI_TOTALAR);
+        uint32_t r   = winRd32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_AXI_TOTALR);
+        uint32_t aw  = winRd32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_AXI_TOTALAW);
+        uint32_t b   = winRd32(&hw->vdec0, XRING_VCODEC_VDEC_OFF_VCMD + XRING_VCODEC_VCMD_REG_AXI_TOTALB);
+        kprintf("[XRING_D5500] VDEC hard-fault snap irq=0x%x st=0x%08x cmd=0x%08x live=0x%08x axi(ar=%u,r=%u,aw=%u,b=%u)\n",
+                irqStat, wst, cmd, liveSw1, ar, r, aw, b);
+    }
+
+    struct XringVcodecVdecRecoverOps rops;
+    memset(&rops, 0, sizeof(rops));
+    rops.vcmd_abort         = liveVdecVcmdAbortCb;
+    rops.vcmd_reset         = liveVdecVcmdResetCb;
+    rops.vcd_rd32           = liveVdecVcdRd32Cb;
+    rops.vcd_wr32           = liveVdecVcdWr32Cb;
+    rops.smmu_enable_bypass = liveVdecSmmuBypassCb;
+    rops.udelay_fn          = liveVdecUdelay;
+    rops.abort_poll_limit   = 2000u;
+
+    struct XringVcodecVdecRecoverResult recRes;
+    int recRc = xring_vcodec_vdec_recover_fault(&hw->pmFsm, &rops, hw, irqStat, sw1, liveSw1, &recRes);
+
+    int rc = 0;
+    if (recRes.action == XRING_VCODEC_FAULT_NONE) {
+        gHwJobsCompleted++;
+    } else {
+        kprintf("[XRING_D5500] VDEC fault recover act=%u rc=%d irq=0x%x sw1=0x%08x live=0x%08x vcmd=%u/%u vcd=%u/%u fl=%u(%d) pwr=%u(off=%d,on=%d,bp=%d,tbu=%d,axi=%d)\n",
+                static_cast<unsigned>(recRes.action), recRc, irqStat, sw1, liveSw1,
+                recRes.vcmd_aborted ? 1u : 0u, recRes.vcmd_abort_idle ? 1u : 0u,
+                recRes.vcd_aborted ? 1u : 0u, recRes.vcd_abort_cleared ? 1u : 0u,
+                recRes.axife_flushed ? 1u : 0u, recRes.axife_flush_rc,
+                recRes.power_cycled ? 1u : 0u, recRes.power_off_rc, recRes.power_on_rc,
+                recRes.smmu_bypass_rc, recRes.tbu0_relink_rc, recRes.axife_enable_rc);
+        rc = -3;
+    }
+
+    if (out_sw1)    *out_sw1 = sw1;
+    if (out_irq)    *out_irq = irqStat;
+    if (out_cycles) *out_cycles = cyc;
+    if (out_dt_us)  *out_dt_us = dtUs;
+    if (lk) IOLockUnlock(lk);
+    return rc;
+}
+
+int xring_vcodec_d5500_hw_release(void)
+{
+    IOLock *lk = ensureVcodecLock();
+    if (lk) IOLockLock(lk);
+    if (!gD5500VdecHw || gD5500VdecRefCount == 0u) {
+        if (lk) IOLockUnlock(lk);
+        return 0;
+    }
+    gD5500VdecRefCount--;
+    if (gD5500VdecRefCount > 0u) {
+        if (lk) IOLockUnlock(lk);
+        return 0;
+    }
+    LiveVdecHwState *hw = gD5500VdecHw;
+    gD5500VdecHw = nullptr;
+    int offRc = xring_vcodec_vdec_pm_power_off(&hw->pmFsm);
+    unmapLiveVdecWindows(hw);
+    IOFreeData(hw, sizeof(LiveVdecHwState));
+    if (lk) IOLockUnlock(lk);
+    kprintf("[XRING_D5500] HW released off=%d\n", offRc);
+    return offRc;
 }
 
 } // extern "C"

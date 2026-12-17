@@ -1,0 +1,914 @@
+--- a/bsd/kern/kern_sysctl.c
++++ b/bsd/kern/kern_sysctl.c
+@@ -2329,6 +2329,22 @@
+ 
+ 	int res = sysctl_handle_quad(oidp, arg1, arg2, req);
+ 	if (req->newptr && res == 0) {
++		/*
++		 * Wave3.0b Track 3: clear bit 3 (0x8) once PID 1 finishes its own
++		 * CacheFinder and writes kern.dyld_flags via setupDyldCommPage so
++		 * PID 2+ run read-only "post-initproc" ignition and resolve
++		 * _cryptexRootPath = "/private/preboot/Cryptexes/OS".
++		 */
++		uint32_t cryptex_vfs_disable = 0;
++		bool did_clear = false;
++		(void)PE_parse_boot_argn("cryptex-vfs-disable", &cryptex_vfs_disable,
++		    sizeof(cryptex_vfs_disable));
++		dyld_flags = violin_cryptex_filter_dyld_flags(
++		    proc_getpid(req->p), true, dyld_flags,
++		    cryptex_vfs_disable != 0, &did_clear);
++		if (did_clear) {
++			os_atomic_inc(&violin_cryptex_dyld_flags_cleared, relaxed);
++		}
+ 		commpage_update_dyld_flags(dyld_flags);
+ 	}
+ 	return res;
+--- a/bsd/vfs/vfs_lookup.c
++++ b/bsd/vfs/vfs_lookup.c
+@@ -94,6 +94,102 @@
+ #include <security/mac_framework.h>
+ #endif
+ #include <os/atomic_private.h>
++#include <pexpert/pexpert.h>
++#include "ViolinCryptexVfsLogic.h"
++
++#if CONFIG_UNION_MOUNTS
++uint64_t violin_cryptex_vfs_union_skips = 0;
++uint64_t violin_cryptex_vfs_lookup_skips = 0;
++uint64_t violin_cryptex_vfs_cache_skips = 0;
++static int violin_cryptex_vfs_disabled_state = -1;
++
++static bool
++violin_cryptex_vfs_is_disabled(void)
++{
++	int st = os_atomic_load(&violin_cryptex_vfs_disabled_state, relaxed);
++	if (__improbable(st < 0)) {
++		uint32_t dis = 0;
++		(void)PE_parse_boot_argn("cryptex-vfs-disable", &dis, sizeof(dis));
++		st = (dis != 0) ? 1 : 0;
++		os_atomic_store(&violin_cryptex_vfs_disabled_state, st, relaxed);
++	}
++	return st != 0;
++}
++
++static bool
++violin_is_root_systemos_mount(mount_t mp)
++{
++	vnode_t covered = (mp != NULL) ? mp->mnt_vnodecovered : NULLVP;
++	mount_t lower_mp = (covered != NULLVP) ? covered->v_mount : NULL;
++	return violin_cryptex_is_root_systemos_mount_flags(
++	    mp != NULL,
++	    mp != NULL && (mp->mnt_flag & MNT_UNION) != 0,
++	    covered != NULLVP,
++	    covered != NULLVP && (covered->v_flag & VROOT) != 0,
++	    lower_mp != NULL,
++	    lower_mp != NULL && (lower_mp->mnt_flag & MNT_ROOTFS) != 0);
++}
++
++static bool
++violin_is_systemos_hidden_dir(vnode_t vp)
++{
++	if (vp == NULLVP || vp->v_type != VDIR || (vp->v_flag & VROOT) != 0) {
++		return false;
++	}
++	mount_t mp = vp->v_mount;
++	if (!violin_is_root_systemos_mount(mp)) {
++		return false;
++	}
++
++	vnode_t p1 = NULLVP, p2 = NULLVP, p3 = NULLVP;
++	const char *n0 = NULL, *n1 = NULL, *n2 = NULL;
++	bool matched = false;
++
++	vnode_getparent_and_name(vp, &p1, &n0);
++	if (violin_cryptex_is_candidate_hidden_leaf(n0) && p1 != NULLVP) {
++		vnode_getparent_and_name(p1, &p2, &n1);
++		if (p2 != NULLVP && (p2->v_flag & VROOT) == 0 &&
++		    violin_cryptex_streq(n0, "objc")) {
++			vnode_getparent_and_name(p2, &p3, &n2);
++		}
++		violin_cryptex_dir_chain_t chain = {
++			.is_dir = true,
++			.is_vroot = false,
++			.is_root_systemos_mount = true,
++			.n0 = n0,
++			.n1 = n1,
++			.p1_is_vroot = (p1->v_flag & VROOT) != 0,
++			.p1_same_mount = (p1->v_mount == mp),
++			.n2 = n2,
++			.p2_is_vroot = (p2 != NULLVP) && ((p2->v_flag & VROOT) != 0),
++			.p2_same_mount = (p2 != NULLVP) && (p2->v_mount == mp),
++			.p3_is_vroot = (p3 != NULLVP) && ((p3->v_flag & VROOT) != 0),
++			.p3_same_mount = (p3 != NULLVP) && (p3->v_mount == mp),
++		};
++		matched = violin_cryptex_is_hidden_systemos_dir(&chain);
++	}
++
++	if (n2 != NULL) {
++		vnode_putname(n2);
++	}
++	if (p3 != NULLVP) {
++		vnode_put(p3);
++	}
++	if (n1 != NULL) {
++		vnode_putname(n1);
++	}
++	if (p2 != NULLVP) {
++		vnode_put(p2);
++	}
++	if (n0 != NULL) {
++		vnode_putname(n0);
++	}
++	if (p1 != NULLVP) {
++		vnode_put(p1);
++	}
++	return matched;
++}
++#endif /* CONFIG_UNION_MOUNTS */
+ 
+ #include <sys/paths.h>
+ 
+@@ -1535,6 +1631,54 @@
+ 	dp = ndp->ni_dvp;
+ 
+ 	if (ndp->ni_vp != NULLVP) {
++#if CONFIG_UNION_MOUNTS
++		/*
++		 * Wave3.0b Track 3 (Site 3): reject warm name-cache hits on
++		 * children of hidden root SystemOS /usr/lib* directories and
++		 * redirect the lookup into the underlying OS rootfs directory.
++		 */
++		if (!(ndp->ni_flag & NAMEI_NOUNION) &&
++		    !(cnp->cn_flags & ISDOTDOT) &&
++		    !violin_cryptex_is_dot_component(cnp->cn_nameptr, (size_t)cnp->cn_namelen) &&
++		    violin_is_root_systemos_mount(ndp->ni_vp->v_mount) &&
++		    !violin_cryptex_vfs_is_disabled()) {
++			vnode_t hidden_parent = NULLVP;
++			bool drop_hidden_parent = false;
++			if (dp != NULLVP) {
++				hidden_parent = dp;
++			} else {
++				hidden_parent = vnode_getparent(ndp->ni_vp);
++				drop_hidden_parent = (hidden_parent != NULLVP);
++			}
++			if (hidden_parent != NULLVP &&
++			    violin_is_systemos_hidden_dir(hidden_parent)) {
++				vnode_t lower_dp = NULLVP;
++				int union_err = lookup_traverse_union(hidden_parent, &lower_dp, ctx);
++				vnode_put(ndp->ni_vp);
++				ndp->ni_vp = NULLVP;
++				if (drop_hidden_parent) {
++					vnode_put(hidden_parent);
++				} else if (dp != NULLVP) {
++					vnode_put(dp);
++				}
++				ndp->ni_dvp = NULLVP;
++				dp = NULLVP;
++				last_dp = NULLVP;
++				if (union_err != 0) {
++					error = union_err;
++					goto bad;
++				}
++				os_atomic_inc(&violin_cryptex_vfs_cache_skips, relaxed);
++				ndp->ni_dvp = lower_dp;
++				dp = lower_dp;
++				dp_authorized = 0;
++				goto unionlookup;
++			}
++			if (drop_hidden_parent) {
++				vnode_put(hidden_parent);
++			}
++		}
++#endif /* CONFIG_UNION_MOUNTS */
+ 		/*
+ 		 * cache_lookup_path returned a non-NULL ni_vp then,
+ 		 * we're guaranteed that the dp is a VDIR, it's
+@@ -1695,6 +1839,25 @@
+ 		}
+ 	}
+ 
++#if CONFIG_UNION_MOUNTS
++	/*
++	 * Wave3.0b Track 3 (Site 2): hide children of root SystemOS /usr/lib
++	 * and /usr/lib/objc before compound-open or VNOP_LOOKUP so lookups
++	 * fall through to OS rootfs via the standard MNT_UNION handler.
++	 */
++	if (violin_cryptex_should_skip_lookup(
++	        violin_cryptex_vfs_is_disabled(),
++	        (ndp->ni_flag & NAMEI_NOUNION) != 0,
++	        (cnp->cn_flags & ISDOTDOT) != 0,
++	        cnp->cn_nameptr,
++	        (size_t)cnp->cn_namelen,
++	        violin_is_systemos_hidden_dir(dp))) {
++		os_atomic_inc(&violin_cryptex_vfs_lookup_skips, relaxed);
++		error = ENOENT;
++		goto lookup_error;
++	}
++#endif /* CONFIG_UNION_MOUNTS */
++
+ 	/*
+ 	 * Now that we've authorized a lookup, can bail out if the filesystem
+ 	 * will be doing a batched operation.  Return an iocount on dvp.
+@@ -1884,7 +2047,7 @@
+ 		if (vnode_getwithref(*new_dvp)) {
+ 			return ENOENT;
+ 		}
+-		return 0;
++		goto check_hidden_union;
+ 	}
+ 
+ 	path = namei_alloc(MAXPATHLEN);
+@@ -1938,6 +2101,25 @@
+ 		}
+ 	}
+ 	nameidone(&nd);
++check_hidden_union:
++	/*
++	 * Wave3.0b Track 3 (Site 1): if union traversal landed on hidden
++	 * root SystemOS /usr/lib or /usr/lib/objc (e.g. from as_lib bindfs),
++	 * skip one more union layer directly to the underlying OS rootfs dir.
++	 */
++	if (error == 0 && *new_dvp != NULLVP &&
++	    violin_cryptex_should_skip_union_target(
++	        violin_cryptex_vfs_is_disabled(),
++	        violin_is_systemos_hidden_dir(*new_dvp))) {
++		vnode_t hidden_mid = *new_dvp;
++		vnode_t lower_dvp = NULLVP;
++		error = lookup_traverse_union(hidden_mid, &lower_dvp, ctx);
++		vnode_put(hidden_mid);
++		*new_dvp = (error == 0) ? lower_dvp : NULLVP;
++		if (error == 0) {
++			os_atomic_inc(&violin_cryptex_vfs_union_skips, relaxed);
++		}
++	}
+ done:
+ 	if (path) {
+ 		namei_free(path, MAXPATHLEN);
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -138,6 +138,8 @@
+ #include <sys/trust_caches.h>
+ #include <libkern/amfi/amfi.h>
+ #include <IOKit/IOBSD.h>
++#include <pexpert/pexpert.h>
++#include "ViolinCryptexSrLogic.h"
+ 
+ #if VM_MAP_DEBUG_APPLE_PROTECT
+ SYSCTL_INT(_vm, OID_AUTO, map_debug_apple_protect, CTLFLAG_RW | CTLFLAG_LOCKED, &vm_map_debug_apple_protect, 0, "");
+@@ -1385,9 +1387,7 @@
+ 	struct vm_shared_region  *shared_region);
+ 
+ #if defined(XNU_OWNER_CACHE_CARRIER) && XNU_OWNER_CACHE_CARRIER && !CONFIG_CSR
+-#if !DEVELOPMENT && !DEBUG
+-#error The independent owner cache carrier is a development instrument
+-#endif
++/* Plan D RELEASE: owner cache carrier enabled */
+ extern int native_verified_block_root_authorized(dev_t);
+ extern int native_verified_block_volume_device(const char *, dev_t *, char *, size_t);
+ unsigned long native_owner_cache_carrier_accepts = 0;
+@@ -1443,6 +1443,105 @@
+ }
+ #endif
+ 
++
++#if !CONFIG_CSR
++uint64_t violin_cryptex_sr_bindfs_allowed = 0;
++
++static boolean_t
++violin_cryptex_sr_bindfs_trusted(vnode_t rdir_vp, vnode_t vp)
++{
++	uint32_t disabled = 0;
++	vnode_t preboot_vp = NULLVP;
++	vnode_t cryptex_sys_vp = NULLVP;
++	vnode_t cs_cov = NULLVP;
++	vnode_t scdir_os_vp = NULLVP;
++	vnode_t scdir_dk_vp = NULLVP;
++	vfs_context_t kctx = vfs_context_kernel();
++	boolean_t trusted = FALSE;
++
++	if (rdir_vp != rootvnode || vp == NULLVP ||
++	    vnode_vtype(vp) != VREG || vnode_tag(vp) != VT_BINDFS) {
++		return FALSE;
++	}
++
++	(void)PE_parse_boot_argn("cryptex-vfs-disable", &disabled, sizeof(disabled));
++	if (disabled != 0) {
++		return FALSE;
++	}
++
++	mount_t mp = vnode_mount(vp);
++	if (mp == NULL) {
++		return FALSE;
++	}
++
++	(void)vnode_lookup("/private/preboot/Cryptexes", 0, &preboot_vp, kctx);
++	(void)vnode_lookup("/private/preboot/Cryptexes/OS/System", 0, &cryptex_sys_vp, kctx);
++	(void)vnode_lookup("/private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld", 0, &scdir_os_vp, kctx);
++	(void)vnode_lookup("/private/preboot/Cryptexes/OS/System/DriverKit/System/Library/dyld", 0, &scdir_dk_vp, kctx);
++
++	mount_t cs_mp = (cryptex_sys_vp != NULLVP) ? vnode_mount(cryptex_sys_vp) : NULL;
++	if (cs_mp != NULL) {
++		cs_cov = vfs_vnodecovered(cs_mp);
++	}
++
++	bool parent_ok = false;
++	vnode_t pvp = vnode_parent(vp);
++	if (cryptex_sys_vp != NULLVP && cs_mp != NULL && pvp != NULLVP) {
++		if (scdir_os_vp != NULLVP && vnode_vtype(scdir_os_vp) == VDIR &&
++		    vnode_mount(scdir_os_vp) == cs_mp && pvp == scdir_os_vp) {
++			parent_ok = true;
++		} else if (scdir_dk_vp != NULLVP && vnode_vtype(scdir_dk_vp) == VDIR &&
++		    vnode_mount(scdir_dk_vp) == cs_mp && pvp == scdir_dk_vp) {
++			parent_ok = true;
++		}
++	}
++
++	mount_t pb_mp = (preboot_vp != NULLVP) ? vnode_mount(preboot_vp) : NULL;
++
++	violin_cryptex_sr_check_t chk = {
++		.disabled = (disabled != 0),
++		.rdir_is_rootvnode = (rdir_vp == rootvnode),
++		.vp_is_vreg = (vnode_vtype(vp) == VREG),
++		.vp_is_bindfs_tag = (vnode_tag(vp) == VT_BINDFS),
++		.mp_valid = (mp != NULL),
++		.mp_rdonly = ((vfs_flags(mp) & MNT_RDONLY) != 0),
++		.mp_local = ((vfs_flags(mp) & MNT_LOCAL) != 0),
++		.mp_is_union = ((vfs_flags(mp) & MNT_UNION) != 0),
++		.mp_fstypename = vfs_statfs(mp)->f_fstypename,
++		.preboot_valid = (preboot_vp != NULLVP && pb_mp != NULL),
++		.preboot_rdonly = (pb_mp != NULL && ((vfs_flags(pb_mp) & MNT_RDONLY) != 0)),
++		.cryptex_sys_valid = (cryptex_sys_vp != NULLVP && cs_mp != NULL),
++		.cryptex_sys_is_dir = (cryptex_sys_vp != NULLVP && vnode_vtype(cryptex_sys_vp) == VDIR),
++		.cryptex_sys_is_vroot = (cryptex_sys_vp != NULLVP && vnode_isvroot(cryptex_sys_vp)),
++		.vp_mount_eq_cryptex_sys = (cs_mp != NULL && mp == cs_mp),
++		.cryptex_sys_covered_on_preboot = (pb_mp != NULL && cs_cov != NULLVP && vnode_mount(cs_cov) == pb_mp),
++		.parent_matches_trusted_scdir = parent_ok,
++	};
++
++	if (violin_cryptex_sr_is_trusted_bindfs(&chk)) {
++		os_atomic_inc(&violin_cryptex_sr_bindfs_allowed, relaxed);
++		trusted = TRUE;
++	}
++
++	if (scdir_dk_vp != NULLVP) {
++		(void)vnode_put(scdir_dk_vp);
++	}
++	if (scdir_os_vp != NULLVP) {
++		(void)vnode_put(scdir_os_vp);
++	}
++	if (cs_cov != NULLVP) {
++		(void)vnode_put(cs_cov);
++	}
++	if (cryptex_sys_vp != NULLVP) {
++		(void)vnode_put(cryptex_sys_vp);
++	}
++	if (preboot_vp != NULLVP) {
++		(void)vnode_put(preboot_vp);
++	}
++	return trusted;
++}
++#endif /* !CONFIG_CSR */
++
+ /*
+  * Setup part of _shared_region_map_and_slide().
+  * It had to be broken out of _shared_region_map_and_slide() to
+@@ -1778,6 +1877,7 @@
+ #if defined(XNU_OWNER_CACHE_CARRIER) && XNU_OWNER_CACHE_CARRIER
+ 		boolean_t owner_carrier = FALSE;
+ #endif
++		boolean_t cryptex_bindfs = FALSE;
+ 		if (srfmp->vp->v_mount != rdir_vp->v_mount) {
+ #if defined(XNU_OWNER_CACHE_CARRIER) && XNU_OWNER_CACHE_CARRIER
+ 			owner_carrier = native_owner_shared_cache_carrier(rdir_vp, srfmp->vp);
+@@ -1794,6 +1894,13 @@
+ 			    && !owner_carrier
+ #endif
+ 			    ) {
++				cryptex_bindfs = violin_cryptex_sr_bindfs_trusted(rdir_vp, srfmp->vp);
++			}
++			if ((error || srfmp->vp->v_mount != preboot_vp->v_mount)
++#if defined(XNU_OWNER_CACHE_CARRIER) && XNU_OWNER_CACHE_CARRIER
++			    && !owner_carrier
++#endif
++			    && !cryptex_bindfs) {
+ 				SHARED_REGION_TRACE_ERROR(
+ 					("shared_region: %p [%d(%s)] map(%p:'%s'): "
+ 					"not on process' root volume nor preboot volume\n",
+@@ -1806,8 +1913,11 @@
+ 					(void)vnode_put(preboot_vp);
+ 				}
+ 				goto done;
+-			} else if (preboot_vp) {
+-				(void)vnode_put(preboot_vp);
++			} else {
++				error = 0;
++				if (preboot_vp) {
++					(void)vnode_put(preboot_vp);
++				}
+ 			}
+ 		}
+ #endif /* CONFIG_CSR */
+@@ -1816,6 +1926,9 @@
+ #if defined(XNU_OWNER_CACHE_CARRIER) && XNU_OWNER_CACHE_CARRIER && !CONFIG_CSR
+ 		    && !owner_carrier
+ #endif
++#if !CONFIG_CSR
++		    && !cryptex_bindfs
++#endif
+ 		    ) {
+ 			char **expected_scdir_path = is_driverkit ? driverkit_scdir_path : scdir_path;
+ 			struct vnode *scdir_vp = NULL;
+@@ -1871,6 +1984,12 @@
+ 			goto done;
+ 		}
+ 		srfmp->file_size = fs;
++#if !CONFIG_CSR
++		if (violin_cryptex_sr_needs_ubc_size_sync(cryptex_bindfs != FALSE,
++		    (int64_t)fs, (int64_t)ubc_getsize(srfmp->vp))) {
++			(void)ubc_setsize(srfmp->vp, fs);
++		}
++#endif /* !CONFIG_CSR */
+ 
+ 		/* get the file's memory object handle */
+ 		srfmp->file_control = ubc_getobject(srfmp->vp, UBC_HOLDOBJECT);
+--- /dev/null
++++ b/bsd/kern/ViolinCryptexVfsLogic.h
+@@ -0,0 +1,180 @@
++/*
++ * SPDX-License-Identifier: BSD-2-Clause-Patent
++ *
++ * ViolinCryptexVfsLogic.h — Freestanding pure-C logic for Wave3.0b Track 3
++ * (System-level Kernel VFS/Overlay Cryptex Path Alignment for Xiaomi Pad 7S Pro
++ * `violin`, iPadOS 27.0.1 `24A446`, XNU 12377.121.6 `arm64e`).
++ *
++ * Zero libc dependencies: shared verbatim between host C11 TDD and isolated
++ * kernel replacements (`kern_sysctl_cryptex.o` + `vfs_lookup_cryptex.o`).
++ */
++#ifndef VIOLIN_CRYPTEX_VFS_LOGIC_H
++#define VIOLIN_CRYPTEX_VFS_LOGIC_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* Bit 3 (0x8) in dyld_flags instructs 24A446 dyld CacheFinder to skip _ignite(). */
++#define VIOLIN_DYLD_FLAGS_SKIP_IGNITION_BIT (UINT64_C(1) << 3)
++
++typedef struct violin_cryptex_dir_chain {
++	bool is_dir;
++	bool is_vroot;
++	bool is_root_systemos_mount;
++	const char *n0; /* vp name */
++	const char *n1; /* parent name */
++	bool p1_is_vroot;
++	bool p1_same_mount;
++	const char *n2; /* grandparent name */
++	bool p2_is_vroot;
++	bool p2_same_mount;
++	bool p3_is_vroot;
++	bool p3_same_mount;
++} violin_cryptex_dir_chain_t;
++
++static inline bool
++violin_cryptex_streq(const char *a, const char *b)
++{
++	if (a == NULL || b == NULL) {
++		return false;
++	}
++	while (*a != '\0' && *b != '\0') {
++		if (*a != *b) {
++			return false;
++		}
++		a++;
++		b++;
++	}
++	return (*a == '\0' && *b == '\0');
++}
++
++/*
++ * Filter PID 1's `kern.dyld_flags` write (from 24A446 dyld setupDyldCommPage):
++ * clears bit 3 (0x8) so PID 2+ run read-only `"post-initproc"` ignition,
++ * discover `/private/preboot/Cryptexes/OS`, and populate `_cryptexRootPath`.
++ * Preserves all other bits (bit 0 forceCustomerCache, bit 35/37, etc.).
++ */
++static inline uint64_t
++violin_cryptex_filter_dyld_flags(
++	int pid,
++	bool has_newptr,
++	uint64_t flags,
++	bool disabled,
++	bool *did_clear_out)
++{
++	if (did_clear_out != NULL) {
++		*did_clear_out = false;
++	}
++	if (!disabled && has_newptr && pid == 1 &&
++	    (flags & VIOLIN_DYLD_FLAGS_SKIP_IGNITION_BIT) != 0) {
++		if (did_clear_out != NULL) {
++			*did_clear_out = true;
++		}
++		return flags & ~VIOLIN_DYLD_FLAGS_SKIP_IGNITION_BIT;
++	}
++	return flags;
++}
++
++/*
++ * Matches ONLY the root Cryptex1,SystemOS union mount (`MNT_UNION` directly
++ * covering `VROOT` of `MNT_ROOTFS`). Excludes `OS` (`MNT_ROOTFS`), `as_lib`
++ * (`/usr/lib` bindfs), `/private/preboot` bindfs, and non-union bindfs views
++ * (`/private/preboot/Cryptexes/OS/{usr,System}`).
++ */
++static inline bool
++violin_cryptex_is_root_systemos_mount_flags(
++	bool has_mp,
++	bool is_union,
++	bool has_covered,
++	bool covered_is_vroot,
++	bool has_lower_mp,
++	bool lower_is_rootfs)
++{
++	return has_mp && is_union && has_covered && covered_is_vroot &&
++	    has_lower_mp && lower_is_rootfs;
++}
++
++/* Fast O(1) leaf name filter before walking parent/grandparent vnodes. */
++static inline bool
++violin_cryptex_is_candidate_hidden_leaf(const char *n0)
++{
++	return violin_cryptex_streq(n0, "lib") || violin_cryptex_streq(n0, "objc");
++}
++
++/*
++ * Matches ONLY `SystemOS:/usr/lib` and `SystemOS:/usr/lib/objc` on the root
++ * `SystemOS` `MNT_UNION` mount (exact 25 OS-Cryptex-only `/usr/lib*` entries).
++ * NEVER matches `/usr`, `/System/...`, decoy nested paths like `/System/usr/lib`,
++ * `as_lib`, `OS`, or `/private/preboot/Cryptexes/OS/usr/...` bindfs views.
++ */
++static inline bool
++violin_cryptex_is_hidden_systemos_dir(const violin_cryptex_dir_chain_t *c)
++{
++	if (c == NULL || !c->is_dir || c->is_vroot || !c->is_root_systemos_mount) {
++		return false;
++	}
++	/* Case 1: SystemOS:/usr/lib */
++	if (violin_cryptex_streq(c->n0, "lib")) {
++		return c->p1_same_mount && !c->p1_is_vroot &&
++		    violin_cryptex_streq(c->n1, "usr") &&
++		    c->p2_same_mount && c->p2_is_vroot;
++	}
++	/* Case 2: SystemOS:/usr/lib/objc */
++	if (violin_cryptex_streq(c->n0, "objc")) {
++		return c->p1_same_mount && !c->p1_is_vroot &&
++		    violin_cryptex_streq(c->n1, "lib") &&
++		    c->p2_same_mount && !c->p2_is_vroot &&
++		    violin_cryptex_streq(c->n2, "usr") &&
++		    c->p3_same_mount && c->p3_is_vroot;
++	}
++	return false;
++}
++
++static inline bool
++violin_cryptex_is_dot_component(const char *name, size_t namelen)
++{
++	return (name != NULL && namelen == 1U && name[0] == '.');
++}
++
++/*
++ * Site 2 (`unionlookup:`) decision predicate: hide direct children of a hidden
++ * root SystemOS directory so lookup falls through to the underlying OS rootfs.
++ * Never skips when disabled, NAMEI_NOUNION, "..", or ".".
++ */
++static inline bool
++violin_cryptex_should_skip_lookup(
++	bool disabled,
++	bool nounion,
++	bool is_dotdot,
++	const char *comp_name,
++	size_t comp_len,
++	bool dir_is_hidden)
++{
++	if (disabled || nounion || is_dotdot ||
++	    violin_cryptex_is_dot_component(comp_name, comp_len)) {
++		return false;
++	}
++	return dir_is_hidden;
++}
++
++/*
++ * Site 1 (`lookup_traverse_union`) decision predicate: if union traversal
++ * landed on a hidden root SystemOS directory (e.g. as_lib -> SystemOS:/usr/lib),
++ * transparently skip one more union layer to OS:/usr/lib.
++ */
++static inline bool
++violin_cryptex_should_skip_union_target(bool disabled, bool target_is_hidden)
++{
++	return !disabled && target_is_hidden;
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* VIOLIN_CRYPTEX_VFS_LOGIC_H */
+--- /dev/null
++++ b/bsd/vfs/ViolinCryptexVfsLogic.h
+@@ -0,0 +1,180 @@
++/*
++ * SPDX-License-Identifier: BSD-2-Clause-Patent
++ *
++ * ViolinCryptexVfsLogic.h — Freestanding pure-C logic for Wave3.0b Track 3
++ * (System-level Kernel VFS/Overlay Cryptex Path Alignment for Xiaomi Pad 7S Pro
++ * `violin`, iPadOS 27.0.1 `24A446`, XNU 12377.121.6 `arm64e`).
++ *
++ * Zero libc dependencies: shared verbatim between host C11 TDD and isolated
++ * kernel replacements (`kern_sysctl_cryptex.o` + `vfs_lookup_cryptex.o`).
++ */
++#ifndef VIOLIN_CRYPTEX_VFS_LOGIC_H
++#define VIOLIN_CRYPTEX_VFS_LOGIC_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* Bit 3 (0x8) in dyld_flags instructs 24A446 dyld CacheFinder to skip _ignite(). */
++#define VIOLIN_DYLD_FLAGS_SKIP_IGNITION_BIT (UINT64_C(1) << 3)
++
++typedef struct violin_cryptex_dir_chain {
++	bool is_dir;
++	bool is_vroot;
++	bool is_root_systemos_mount;
++	const char *n0; /* vp name */
++	const char *n1; /* parent name */
++	bool p1_is_vroot;
++	bool p1_same_mount;
++	const char *n2; /* grandparent name */
++	bool p2_is_vroot;
++	bool p2_same_mount;
++	bool p3_is_vroot;
++	bool p3_same_mount;
++} violin_cryptex_dir_chain_t;
++
++static inline bool
++violin_cryptex_streq(const char *a, const char *b)
++{
++	if (a == NULL || b == NULL) {
++		return false;
++	}
++	while (*a != '\0' && *b != '\0') {
++		if (*a != *b) {
++			return false;
++		}
++		a++;
++		b++;
++	}
++	return (*a == '\0' && *b == '\0');
++}
++
++/*
++ * Filter PID 1's `kern.dyld_flags` write (from 24A446 dyld setupDyldCommPage):
++ * clears bit 3 (0x8) so PID 2+ run read-only `"post-initproc"` ignition,
++ * discover `/private/preboot/Cryptexes/OS`, and populate `_cryptexRootPath`.
++ * Preserves all other bits (bit 0 forceCustomerCache, bit 35/37, etc.).
++ */
++static inline uint64_t
++violin_cryptex_filter_dyld_flags(
++	int pid,
++	bool has_newptr,
++	uint64_t flags,
++	bool disabled,
++	bool *did_clear_out)
++{
++	if (did_clear_out != NULL) {
++		*did_clear_out = false;
++	}
++	if (!disabled && has_newptr && pid == 1 &&
++	    (flags & VIOLIN_DYLD_FLAGS_SKIP_IGNITION_BIT) != 0) {
++		if (did_clear_out != NULL) {
++			*did_clear_out = true;
++		}
++		return flags & ~VIOLIN_DYLD_FLAGS_SKIP_IGNITION_BIT;
++	}
++	return flags;
++}
++
++/*
++ * Matches ONLY the root Cryptex1,SystemOS union mount (`MNT_UNION` directly
++ * covering `VROOT` of `MNT_ROOTFS`). Excludes `OS` (`MNT_ROOTFS`), `as_lib`
++ * (`/usr/lib` bindfs), `/private/preboot` bindfs, and non-union bindfs views
++ * (`/private/preboot/Cryptexes/OS/{usr,System}`).
++ */
++static inline bool
++violin_cryptex_is_root_systemos_mount_flags(
++	bool has_mp,
++	bool is_union,
++	bool has_covered,
++	bool covered_is_vroot,
++	bool has_lower_mp,
++	bool lower_is_rootfs)
++{
++	return has_mp && is_union && has_covered && covered_is_vroot &&
++	    has_lower_mp && lower_is_rootfs;
++}
++
++/* Fast O(1) leaf name filter before walking parent/grandparent vnodes. */
++static inline bool
++violin_cryptex_is_candidate_hidden_leaf(const char *n0)
++{
++	return violin_cryptex_streq(n0, "lib") || violin_cryptex_streq(n0, "objc");
++}
++
++/*
++ * Matches ONLY `SystemOS:/usr/lib` and `SystemOS:/usr/lib/objc` on the root
++ * `SystemOS` `MNT_UNION` mount (exact 25 OS-Cryptex-only `/usr/lib*` entries).
++ * NEVER matches `/usr`, `/System/...`, decoy nested paths like `/System/usr/lib`,
++ * `as_lib`, `OS`, or `/private/preboot/Cryptexes/OS/usr/...` bindfs views.
++ */
++static inline bool
++violin_cryptex_is_hidden_systemos_dir(const violin_cryptex_dir_chain_t *c)
++{
++	if (c == NULL || !c->is_dir || c->is_vroot || !c->is_root_systemos_mount) {
++		return false;
++	}
++	/* Case 1: SystemOS:/usr/lib */
++	if (violin_cryptex_streq(c->n0, "lib")) {
++		return c->p1_same_mount && !c->p1_is_vroot &&
++		    violin_cryptex_streq(c->n1, "usr") &&
++		    c->p2_same_mount && c->p2_is_vroot;
++	}
++	/* Case 2: SystemOS:/usr/lib/objc */
++	if (violin_cryptex_streq(c->n0, "objc")) {
++		return c->p1_same_mount && !c->p1_is_vroot &&
++		    violin_cryptex_streq(c->n1, "lib") &&
++		    c->p2_same_mount && !c->p2_is_vroot &&
++		    violin_cryptex_streq(c->n2, "usr") &&
++		    c->p3_same_mount && c->p3_is_vroot;
++	}
++	return false;
++}
++
++static inline bool
++violin_cryptex_is_dot_component(const char *name, size_t namelen)
++{
++	return (name != NULL && namelen == 1U && name[0] == '.');
++}
++
++/*
++ * Site 2 (`unionlookup:`) decision predicate: hide direct children of a hidden
++ * root SystemOS directory so lookup falls through to the underlying OS rootfs.
++ * Never skips when disabled, NAMEI_NOUNION, "..", or ".".
++ */
++static inline bool
++violin_cryptex_should_skip_lookup(
++	bool disabled,
++	bool nounion,
++	bool is_dotdot,
++	const char *comp_name,
++	size_t comp_len,
++	bool dir_is_hidden)
++{
++	if (disabled || nounion || is_dotdot ||
++	    violin_cryptex_is_dot_component(comp_name, comp_len)) {
++		return false;
++	}
++	return dir_is_hidden;
++}
++
++/*
++ * Site 1 (`lookup_traverse_union`) decision predicate: if union traversal
++ * landed on a hidden root SystemOS directory (e.g. as_lib -> SystemOS:/usr/lib),
++ * transparently skip one more union layer to OS:/usr/lib.
++ */
++static inline bool
++violin_cryptex_should_skip_union_target(bool disabled, bool target_is_hidden)
++{
++	return !disabled && target_is_hidden;
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* VIOLIN_CRYPTEX_VFS_LOGIC_H */
+--- /dev/null
++++ b/bsd/vm/ViolinCryptexSrLogic.h
+@@ -0,0 +1,112 @@
++/*
++ * SPDX-License-Identifier: BSD-2-Clause-Patent
++ *
++ * ViolinCryptexSrLogic.h — Freestanding pure-C logic for Wave3.0c Track 2
++ * (Cryptex bindfs shared-region trust validation for `bsd/vm/vm_unix.c`).
++ *
++ * Zero libc dependencies: shared verbatim between host C11 TDD and isolated
++ * kernel object replacement (`vm_unix_cryptex.o` -> `bsd/RELEASE/vm_unix.o`).
++ */
++#ifndef VIOLIN_CRYPTEX_SR_LOGIC_H
++#define VIOLIN_CRYPTEX_SR_LOGIC_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++typedef struct violin_cryptex_sr_check {
++	bool disabled;
++	bool rdir_is_rootvnode;
++	bool vp_is_vreg;
++	bool vp_is_bindfs_tag;
++	bool mp_valid;
++	bool mp_rdonly;
++	bool mp_local;
++	bool mp_is_union;
++	const char *mp_fstypename;
++	bool preboot_valid;
++	bool preboot_rdonly;
++	bool cryptex_sys_valid;
++	bool cryptex_sys_is_dir;
++	bool cryptex_sys_is_vroot;
++	bool vp_mount_eq_cryptex_sys;
++	bool cryptex_sys_covered_on_preboot;
++	bool parent_matches_trusted_scdir;
++} violin_cryptex_sr_check_t;
++
++static inline bool
++violin_cryptex_sr_streq(const char *a, const char *b)
++{
++	if (a == NULL || b == NULL) {
++		return false;
++	}
++	while (*a != '\0' && *b != '\0') {
++		if (*a != *b) {
++			return false;
++		}
++		a++;
++		b++;
++	}
++	return (*a == '\0' && *b == '\0');
++}
++
++/*
++ * Fail-closed trust gate for isolated-shared-region / DriverKit processes
++ * opening dyld shared caches via violin's read-only non-union `bindfs` view at
++ * `/private/preboot/Cryptexes/OS/System` (`native_cryptex_os_view()`).
++ *
++ * Requires ALL invariants simultaneously:
++ *  - `cryptex-vfs-disable=1` boot-arg NOT set
++ *  - Process root dir is system `rootvnode` (never chroot)
++ *  - Regular file (`VREG`) with `VT_BINDFS` tag on a local, read-only,
++ *    non-union `bindfs` mount
++ *  - Mount equals the exact `VROOT` mount of `/private/preboot/Cryptexes/OS/System`
++ *  - That mount covers a vnode on the read-only `/private/preboot/Cryptexes` mount
++ *  - File's parent directory is strictly one of the two Apple dyld cache dirs
++ *    (`.../System/Library/Caches/com.apple.dyld` or
++ *     `.../System/DriverKit/System/Library/dyld`).
++ */
++static inline bool
++violin_cryptex_sr_is_trusted_bindfs(const violin_cryptex_sr_check_t *c)
++{
++	if (c == NULL || c->disabled) {
++		return false;
++	}
++	return c->rdir_is_rootvnode &&
++	    c->vp_is_vreg &&
++	    c->vp_is_bindfs_tag &&
++	    c->mp_valid &&
++	    c->mp_rdonly &&
++	    c->mp_local &&
++	    !c->mp_is_union &&
++	    violin_cryptex_sr_streq(c->mp_fstypename, "bindfs") &&
++	    c->preboot_valid &&
++	    c->preboot_rdonly &&
++	    c->cryptex_sys_valid &&
++	    c->cryptex_sys_is_dir &&
++	    c->cryptex_sys_is_vroot &&
++	    c->vp_mount_eq_cryptex_sys &&
++	    c->cryptex_sys_covered_on_preboot &&
++	    c->parent_matches_trusted_scdir;
++}
++
++/*
++ * `bind_getnewvnode()` initializes `vnfs_filesize = 0` (`ui_size = 0`).
++ * Sync UBC size to the real APFS lower-vnode size before mapping into a shared
++ * region so `memory_object_cluster_size()` sees the real file extent immediately.
++ */
++static inline bool
++violin_cryptex_sr_needs_ubc_size_sync(bool cryptex_bindfs, int64_t file_size, int64_t ubc_size)
++{
++	return cryptex_bindfs && file_size > 0 && ubc_size < file_size;
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* VIOLIN_CRYPTEX_SR_LOGIC_H */

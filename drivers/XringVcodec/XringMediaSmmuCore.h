@@ -672,6 +672,111 @@ static inline int xring_msmmu_validate_caps(const struct XringMsmmuCaps *caps,
  * 5. TCU/TBU Q-Channel Handshake & NS SID/SSID Wrapper Programming
  * ============================================================================ */
 
+static inline int xring_msmmu_qch_power_ctrl_ex(uint32_t (*rd32)(void *ctx, uint32_t off),
+                                                void (*wr32)(void *ctx, uint32_t off, uint32_t val),
+                                                void *ctx,
+                                                bool is_tbu,
+                                                bool power_on,
+                                                uint32_t poll_limit,
+                                                void (*udelay_fn)(void *ctx, uint32_t us),
+                                                void *udelay_ctx,
+                                                uint32_t *out_cg_state,
+                                                uint32_t *out_pd_state)
+{
+    uint32_t cg_ctrl  = is_tbu ? XRING_MSMMU_TBU_QCH_CG_CTRL  : XRING_MSMMU_TCU_QCH_CG_CTRL;
+    uint32_t cg_state = is_tbu ? XRING_MSMMU_TBU_QCH_CG_STATE : XRING_MSMMU_TCU_QCH_CG_STATE;
+    uint32_t pd_ctrl  = is_tbu ? XRING_MSMMU_TBU_QCH_PD_CTRL  : XRING_MSMMU_TCU_QCH_PD_CTRL;
+    uint32_t pd_state = is_tbu ? XRING_MSMMU_TBU_QCH_PD_STATE : XRING_MSMMU_TCU_QCH_PD_STATE;
+    uint32_t i;
+    uint32_t last_cg = 0u, last_pd = 0u;
+
+    if (out_cg_state) *out_cg_state = 0u;
+    if (out_pd_state) *out_pd_state = 0u;
+    if (!rd32 || !wr32 || poll_limit == 0u) {
+        return XRING_MSMMU_ERR_INVAL;
+    }
+
+    if (!is_tbu && power_on) {
+        last_pd = rd32(ctx, pd_state);
+        if ((last_pd & XRING_MSMMU_QACCEPTN_PD) != 0u) {
+            if (out_cg_state) *out_cg_state = rd32(ctx, cg_state);
+            if (out_pd_state) *out_pd_state = last_pd;
+            return XRING_MSMMU_OK;
+        }
+    }
+
+    wr32(ctx, cg_ctrl, XRING_MSMMU_QREQN_CG_SET);
+    for (i = 0u; i < poll_limit; ++i) {
+        last_cg = rd32(ctx, cg_state);
+        if ((last_cg & XRING_MSMMU_QACCEPTN_CG_ST) != 0u) {
+            break;
+        }
+        if (udelay_fn) {
+            udelay_fn(udelay_ctx, 10u);
+        }
+    }
+    if (i == poll_limit) {
+        if (out_cg_state) *out_cg_state = last_cg;
+        if (out_pd_state) *out_pd_state = rd32(ctx, pd_state);
+        return XRING_MSMMU_ERR_TIMEOUT;
+    }
+
+    if (power_on) {
+        wr32(ctx, pd_ctrl, XRING_MSMMU_QREQN_PD);
+        for (i = 0u; i < poll_limit; ++i) {
+            last_pd = rd32(ctx, pd_state);
+            if ((last_pd & XRING_MSMMU_QACCEPTN_PD) != 0u) {
+                break;
+            }
+            if (udelay_fn) {
+                udelay_fn(udelay_ctx, 10u);
+            }
+        }
+        if (i == poll_limit) {
+            if (out_cg_state) *out_cg_state = last_cg;
+            if (out_pd_state) *out_pd_state = last_pd;
+            return XRING_MSMMU_ERR_TIMEOUT;
+        }
+        wr32(ctx, cg_ctrl, XRING_MSMMU_QREQN_CG_SET | XRING_MSMMU_QCH_CG_CTRL_EN);
+        if (out_cg_state) *out_cg_state = rd32(ctx, cg_state);
+        if (out_pd_state) *out_pd_state = last_pd;
+        return XRING_MSMMU_OK;
+    }
+
+    wr32(ctx, pd_ctrl, 0u);
+    for (i = 0u; i < poll_limit; ++i) {
+        last_pd = rd32(ctx, pd_state);
+        if ((last_pd & XRING_MSMMU_QACCEPTN_PD) == 0u) {
+            break;
+        }
+        if (udelay_fn) {
+            udelay_fn(udelay_ctx, 10u);
+        }
+    }
+    if (i == poll_limit) {
+        if (out_cg_state) *out_cg_state = last_cg;
+        if (out_pd_state) *out_pd_state = last_pd;
+        return XRING_MSMMU_ERR_TIMEOUT;
+    }
+
+    wr32(ctx, cg_ctrl, 0u);
+    for (i = 0u; i < poll_limit; ++i) {
+        last_cg = rd32(ctx, cg_state);
+        if ((last_cg & XRING_MSMMU_QACCEPTN_CG_ST) == 0u) {
+            break;
+        }
+        if (udelay_fn) {
+            udelay_fn(udelay_ctx, 10u);
+        }
+    }
+    if (out_cg_state) *out_cg_state = last_cg;
+    if (out_pd_state) *out_pd_state = last_pd;
+    if (i == poll_limit) {
+        return XRING_MSMMU_ERR_TIMEOUT;
+    }
+    return XRING_MSMMU_OK;
+}
+
 static inline int xring_msmmu_qch_power_ctrl(uint32_t (*rd32)(void *ctx, uint32_t off),
                                              void (*wr32)(void *ctx, uint32_t off, uint32_t val),
                                              void *ctx,
@@ -679,66 +784,8 @@ static inline int xring_msmmu_qch_power_ctrl(uint32_t (*rd32)(void *ctx, uint32_
                                              bool power_on,
                                              uint32_t poll_limit)
 {
-    uint32_t cg_ctrl  = is_tbu ? XRING_MSMMU_TBU_QCH_CG_CTRL  : XRING_MSMMU_TCU_QCH_CG_CTRL;
-    uint32_t cg_state = is_tbu ? XRING_MSMMU_TBU_QCH_CG_STATE : XRING_MSMMU_TCU_QCH_CG_STATE;
-    uint32_t pd_ctrl  = is_tbu ? XRING_MSMMU_TBU_QCH_PD_CTRL  : XRING_MSMMU_TCU_QCH_PD_CTRL;
-    uint32_t pd_state = is_tbu ? XRING_MSMMU_TBU_QCH_PD_STATE : XRING_MSMMU_TCU_QCH_PD_STATE;
-    uint32_t i;
-
-    if (!rd32 || !wr32 || poll_limit == 0u) {
-        return XRING_MSMMU_ERR_INVAL;
-    }
-
-    if (!is_tbu && power_on) {
-        if ((rd32(ctx, pd_state) & XRING_MSMMU_QACCEPTN_PD) != 0u) {
-            return XRING_MSMMU_OK;
-        }
-    }
-
-    wr32(ctx, cg_ctrl, XRING_MSMMU_QREQN_CG_SET);
-    for (i = 0u; i < poll_limit; ++i) {
-        if ((rd32(ctx, cg_state) & XRING_MSMMU_QACCEPTN_CG_ST) != 0u) {
-            break;
-        }
-    }
-    if (i == poll_limit) {
-        return XRING_MSMMU_ERR_TIMEOUT;
-    }
-
-    if (power_on) {
-        wr32(ctx, pd_ctrl, XRING_MSMMU_QREQN_PD);
-        for (i = 0u; i < poll_limit; ++i) {
-            if ((rd32(ctx, pd_state) & XRING_MSMMU_QACCEPTN_PD) != 0u) {
-                break;
-            }
-        }
-        if (i == poll_limit) {
-            return XRING_MSMMU_ERR_TIMEOUT;
-        }
-        wr32(ctx, cg_ctrl, XRING_MSMMU_QREQN_CG_SET | XRING_MSMMU_QCH_CG_CTRL_EN);
-        return XRING_MSMMU_OK;
-    }
-
-    wr32(ctx, pd_ctrl, 0u);
-    for (i = 0u; i < poll_limit; ++i) {
-        if ((rd32(ctx, pd_state) & XRING_MSMMU_QACCEPTN_PD) == 0u) {
-            break;
-        }
-    }
-    if (i == poll_limit) {
-        return XRING_MSMMU_ERR_TIMEOUT;
-    }
-
-    wr32(ctx, cg_ctrl, 0u);
-    for (i = 0u; i < poll_limit; ++i) {
-        if ((rd32(ctx, cg_state) & XRING_MSMMU_QACCEPTN_CG_ST) == 0u) {
-            break;
-        }
-    }
-    if (i == poll_limit) {
-        return XRING_MSMMU_ERR_TIMEOUT;
-    }
-    return XRING_MSMMU_OK;
+    return xring_msmmu_qch_power_ctrl_ex(rd32, wr32, ctx, is_tbu, power_on, poll_limit,
+                                         NULL, NULL, NULL, NULL);
 }
 
 static inline void xring_msmmu_program_sid_ports(void (*id_wr32)(void *ctx, uint32_t off, uint32_t val),

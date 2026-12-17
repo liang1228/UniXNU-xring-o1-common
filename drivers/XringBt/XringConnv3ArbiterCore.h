@@ -1,29 +1,39 @@
-/* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/*
- * XringConnv3ArbiterCore.h — Clean-Room Pure C11 Freestanding Shared-Chip
- * Power & Reset Arbiter for MT6639 Combo Wi-Fi 7 (PCIe1) + Bluetooth (dwuart3)
- * on Xiaomi Pad 7S Pro (violin / O81A / XRING O1).
- *
- * Zero libc dependencies: uses <stdbool.h>, <stddef.h>, <stdint.h> only.
- * Compatible with C11 (-ffreestanding -nostdlib, ASan/UBSan) and XNU C++23.
- *
- * HARD RED LINE INVARIANTS:
- *   1. PAD_GPIO_115 (dw_gpio4 bit 2, EP_PMIC_EN) is physically shared between
- *      PCIe1 MT6639 Wi-Fi 7 and MT6639 Bluetooth. PAD_GPIO_114 (dw_gpio4 bit 1,
- *      BT_RST) shares dw_gpio4's RMW DDR register (+0x04) with PAD_GPIO_113
- *      (WF_RST, bit 0) and PAD_GPIO_115 (bit 2).
- *   2. Whenever Wi-Fi is BRINGING_UP or ACTIVE (ref_mask & XR_CONNV3_CLIENT_WIFI):
- *      - BT attach, detach, reset, and fault handling MUST produce ZERO writes
- *        to PAD_GPIO_113, PAD_GPIO_114, PAD_GPIO_115, or clk_32k_o2.
- *      - Whole-chip and subsystem BT resets are strictly denied.
- *   3. Standalone power-up (0 -> 1) and power-down (1 -> 0) occur ONLY when the
- *      other radio holds zero references and is strictly OFF.
- *   4. QEMU mode (is_qemu=true) and fault-latched state fail closed with ZERO
- *      hardware callback invocations.
- */
+#ifndef XRING_CONNV3_ARBITER_CORE_V2_H
+#define XRING_CONNV3_ARBITER_CORE_V2_H
 
-#ifndef XRING_CONNV3_ARBITER_CORE_H
-#define XRING_CONNV3_ARBITER_CORE_H
+/*
+ * XringConnv3ArbiterCore.h (bt@2.3) — Clean-room MT6639 Combo Wi-Fi 7 / BT
+ * Power & Reset Coexistence Arbiter for XRING O1 (violin / O81A).
+ *
+ * bt@2.3 Silicon Upgrades (building on bt@2.2 verified dw_gpio4 DR0/DDR fixes):
+ *   - Added guarded dw_gpio3 (0xEC128000, same page as dw_gpio4) helper for
+ *     PAD_GPIO_084 (BT_FIND_MY_PHONE / PowerOffBLE exit pulse, bit 3 ONLY,
+ *     matching franklin1_o81a_pad_bt_overlay.dtsi & btmtk_proj_sp.c:L1634-1637).
+ *   - Explicit 50 ms driven-LOW BT_RST reset hold (SUBSYS_RESET_GPIO_DELAY_TIME)
+ *     when force_clean_reset_pulse=true (even if GPIO_114 started as input-PD),
+ *     followed by 150 ms BGF ROM boot settle & physical EXT_PORTA readback.
+ *   - Added read-only LPIS dw_gpio0/dw_gpio1 (0xE000C000) base constants for
+ *     FAULTB (GPIO_003) & BT_WAKE_AP (GPIO_037) telemetry.
+ *
+ * Verified Android connv3_core.c (L1043-L1075) + XringPcie.cpp Contract:
+ *   1. PAD_GPIO_084 (dw_gpio3@0xEC128000 bit 3)  = BT_FMD      [BT ONLY]
+ *   2. PAD_GPIO_113 (dw_gpio4@0xEC128080 bit 0)  = WF_RST      [Wi-Fi ONLY]
+ *   3. PAD_GPIO_114 (dw_gpio4@0xEC128080 bit 1)  = BT_RST      [BT ONLY]
+ *   4. PAD_GPIO_115 (dw_gpio4@0xEC128080 bit 2)  = EP_PMIC_EN  [SHARED]
+ *   5. PAD_GPIO_129 (dw_gpio4@0xEC128080 bit 16) = UART3_RXD   [Phase 1 input-enable]
+ *   6. clk_32k_o2 (MPMIC 32.768 kHz RTC)                       [SHARED]
+ *
+ * Hard Coexistence Red Lines:
+ *   - BT MUST NEVER write PAD_GPIO_113 (WF_RST) under any circumstance.
+ *   - BT MUST NEVER write any bit of dw_gpio3 other than bit 3 (PAD_GPIO_084).
+ *   - While Wi-Fi is active (EP_PMIC_EN=1 && WF_RST=1), BT MUST NEVER write
+ *     PAD_GPIO_115 (EP_PMIC_EN) or clk_32k_o2 — neither on power-on nor on
+ *     power-off / error recovery.
+ *   - BT MUST WAIT until XringPcie finishes its early dw_gpio4 setup
+ *     (pcie_stage >= 7, or QEMU/standalone 0x00/0xFF) BEFORE touching
+ *     dw_gpio4.DR0 (0x08 hiword-masked bit 1) or dw_gpio4.DDR (0x04 bit 1).
+ *   - Pure freestanding C11/C++ header: 0 libc/XNU dependencies.
+ */
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -33,568 +43,469 @@
 extern "C" {
 #endif
 
-/* ============================================================================
- * 1. O81A Connectivity GPIO Bank & Pin Constants (running-fdt.dts)
- *
- * Note: gpio2@E000C100 has only 17 pins (GPIO_064..080), so dw_gpio4@EC128080
- * maps PAD_GPIO_113..144 to bits 0..31. Always address by physical bank + bit.
- * ============================================================================ */
+/* XRING O1 PERI dw_gpio page (0xEC128000): bank 3 @ +0x00, bank 4 @ +0x80 */
+#define XR_CONNV3_GPIO_PAGE_PA          0xEC128000u
+#define XR_CONNV3_GPIO_PAGE_SIZE        0x00001000u
+#define XR_CONNV3_GPIO3_BANK_OFF        0x0000u /* GPIO_081..112 */
+#define XR_CONNV3_GPIO3_BASE_PA         0xEC128000u
+#define XR_CONNV3_GPIO4_BANK_OFF        0x0080u /* GPIO_113..144 */
+#define XR_CONNV3_GPIO4_BASE_PA         0xEC128080u
+#define XR_CONNV3_GPIO4_MAP_SIZE        0x00000080u
 
-#define XR_CONNV3_GPIO_PAGE_PA          0xEC128000ULL
-#define XR_CONNV3_GPIO4_PA              0xEC128080ULL
-#define XR_CONNV3_GPIO4_PAGE_OFF        0x0080u
-#define XR_CONNV3_GPIO1_PA              0xE000C080ULL
-#define XR_CONNV3_GPIO0_PA              0xE000C000ULL
+/* XRING O1 LPIS AO dw_gpio page (0xE000C000): bank 0 @ +0x00, bank 1 @ +0x80 (read-only diag) */
+#define XR_CONNV3_LPIS_GPIO_PAGE_PA     0xE000C000u
+#define XR_CONNV3_LPIS_GPIO_PAGE_SIZE   0x00001000u
+#define XR_CONNV3_GPIO0_BANK_OFF        0x0000u /* GPIO_000..031 (bit 3 = MT6376_FAULTB) */
+#define XR_CONNV3_GPIO1_BANK_OFF        0x0080u /* GPIO_032..063 (bits 3/4 = UART1_4, bit 5 = BT_WAKE_AP) */
 
-#define XR_GPIO4_BIT_WF_RST             0u   /* PAD_GPIO_113 */
-#define XR_GPIO4_BIT_BT_RST             1u   /* PAD_GPIO_114 */
-#define XR_GPIO4_BIT_EP_PMIC_EN         2u   /* PAD_GPIO_115 */
-#define XR_GPIO1_BIT_BT_WAKE_HOST       5u   /* PAD_GPIO_037 (active low) */
-#define XR_GPIO0_BIT_PMIC_FAULTB        3u   /* PAD_GPIO_003 (falling IRQ) */
+/* Exact platform/O1/DW_apb_gpio_header.h register offsets */
+#define XR_CONNV3_DW_GPIO_DDR           0x04u /* 1 = output, 0 = input */
+#define XR_CONNV3_DW_GPIO_DR0           0x08u /* bits [15:0], hiword write-enable [31:16] */
+#define XR_CONNV3_DW_GPIO_DR1           0x0Cu /* bits [31:16], hiword write-enable [31:16] */
+#define XR_CONNV3_DW_GPIO_EXT           0x50u /* live pad input readback */
+#define XR_CONNV3_DW_GPIO_VER_ID        0x6Cu /* Synopsys DW_apb_gpio version ID */
+#define XR_CONNV3_DW_GPIO_VER1          0x3231352Au
+#define XR_CONNV3_DW_GPIO_VER2          0x3231342Au
 
-#define XR_PAD_GPIO_WF_RST              113u
-#define XR_PAD_GPIO_BT_RST              114u
-#define XR_PAD_GPIO_EP_PMIC_EN          115u
-#define XR_PAD_GPIO_BT_WAKE             37u
-#define XR_PAD_GPIO_PMIC_FAULTB         3u
+/* Logical pad numbers */
+#define XR_PAD_GPIO_BT_FMD              84u  /* dw_gpio3 bit 3: BT_FIND_MY_PHONE / PowerOffBLE */
+#define XR_PAD_GPIO_WF_RST              113u /* dw_gpio4 bit 0: Wi-Fi ONLY */
+#define XR_PAD_GPIO_BT_RST              114u /* dw_gpio4 bit 1: BT ONLY */
+#define XR_PAD_GPIO_EP_PMIC_EN          115u /* dw_gpio4 bit 2: SHARED */
+#define XR_PAD_GPIO_UART3_RXD           129u /* dw_gpio4 bit 16: Phase 1 input-enable */
 
-#define XR_GPIO_REG_DDR                 0x04u
-#define XR_GPIO_REG_DR0                 0x08u
-#define XR_GPIO_REG_DR1                 0x0Cu
-#define XR_GPIO_REG_EXT_PORTA           0x50u
-#define XR_GPIO_REG_VER_ID              0x6Cu
-#define XR_GPIO_VER_215A                0x3231352Au
-#define XR_GPIO_VER_214A                0x3231342Au
+/* Bit positions inside dw_gpio3 (GPIO_081..112 -> bit = pad - 81) */
+#define XR_GPIO3_BIT_BT_FMD             3u
 
-#define XR_CONNV3_PMIC_EN_SETTLE_US     5000u
-#define XR_CONNV3_BT_RST_SETTLE_US      100000u
-#define XR_CONNV3_BT_RST_PULSE_US       20000u
+/* Bit positions inside dw_gpio4 (GPIO_113..144 -> bit = pad - 113) */
+#define XR_GPIO4_BIT_WF_RST             0u
+#define XR_GPIO4_BIT_BT_RST             1u
+#define XR_GPIO4_BIT_EP_PMIC_EN         2u
+#define XR_GPIO4_BIT_UART3_RXD          16u
 
-/* ============================================================================
- * 2. Client Bitmask, Wi-Fi State, Status Codes & Hardware Ops
- * ============================================================================ */
+/* Timing constants (btmtk_proj_sp.c:L562 & btmtktty.c:L1027) */
+#define XR_CONNV3_BT_RST_LOW_HOLD_MS    50u  /* SUBSYS_RESET_GPIO_DELAY_TIME */
+#define XR_CONNV3_BT_RST_HIGH_SETTLE_MS 150u /* >=100 ms BGF ROM settle with 50 ms margin */
 
-#define XR_CONNV3_CLIENT_NONE           0u
-#define XR_CONNV3_CLIENT_WIFI           (1u << 0u)
-#define XR_CONNV3_CLIENT_BT             (1u << 1u)
+/* XringPcieCore.h ready stage: past dw_gpio4 setup & link up */
+#define XR_CONNV3_PCIE_STAGE_READY      7u
+#define XR_CONNV3_PCIE_STAGE_QEMU       0xFFu
+#define XR_CONNV3_MT6639_VID_DID        0x663914C3u
+#define XR_CONNV3_WIFI_FW_READY_BIT     (1u << 21u) /* XringPcie.cpp ws.fw_ready */
+#define XR_CONNV3_WIFI_STA_READY_BIT    (1u << 23u) /* XringPcie.cpp sta_activate OK -> en0 up */
+#define XR_CONNV3_WIFI_FALLBACK_MS      5000u       /* Proceed safely if stage>=7 persisted >=5s without bit 23 */
 
-typedef enum XrConnv3WifiState {
-    XR_CONNV3_WIFI_OFF          = 0u,
-    XR_CONNV3_WIFI_BRINGING_UP  = 1u,
-    XR_CONNV3_WIFI_ACTIVE       = 2u
-} XrConnv3WifiState;
+/* Return codes */
+#define XR_CONNV3_OK                    0
+#define XR_CONNV3_ERR_ARG               -1
+#define XR_CONNV3_ERR_WIFI_BUSY         -2 /* Wi-Fi mid-bringup (0 < stage < 7), retry later */
+#define XR_CONNV3_ERR_GPIO_FAIL         -3
+#define XR_CONNV3_ERR_FORBIDDEN_PIN     -4 /* Attempt to write WF_RST or shared PMIC while Wi-Fi owns it */
+#define XR_CONNV3_ERR_PMIC_OFF          -5 /* Standalone power-on disabled & EP_PMIC_EN==0 */
 
-typedef enum XrConnv3Status {
-    XR_CONNV3_OK                         =  0,
-    XR_CONNV3_ERR_ARG                    = -1,
-    XR_CONNV3_ERR_QEMU_BYPASS            = -2,
-    XR_CONNV3_ERR_FAULT_LATCHED          = -3,
-    XR_CONNV3_ERR_WIFI_BRINGUP_BUSY      = -4,
-    XR_CONNV3_ERR_RESET_DENIED_WIFI_ACTIVE = -5,
-    XR_CONNV3_ERR_HW_OP_FAILED           = -6,
-    XR_CONNV3_ERR_PMIC_NOT_HIGH          = -7,
-    XR_CONNV3_ERR_ALREADY_RELEASED       = -8
-} XrConnv3Status;
+/* Bitmask of logical radios tracked by arbiter */
+#define XR_CONNV3_RADIO_WIFI            (1u << 0u)
+#define XR_CONNV3_RADIO_BT              (1u << 1u)
 
 typedef struct XrConnv3HwOps {
     void *ctx;
-    bool (*gpio_set_output)(void *ctx, uint16_t pad_gpio, bool high);
-    bool (*gpio_set_input_pd)(void *ctx, uint16_t pad_gpio);
-    bool (*gpio_read_pin)(void *ctx, uint16_t pad_gpio, uint32_t *out_val);
-    int  (*clk32k_set)(void *ctx, bool enable);
-    void (*delay_us)(void *ctx, uint32_t us);
-    bool (*query_wifi_state)(void *ctx, XrConnv3WifiState *out_state);
+    bool (*gpio_read)(void *ctx, uint32_t pad, uint32_t *val_out);
+    bool (*gpio_write)(void *ctx, uint32_t pad, bool high);
+    void (*sleep_ms)(void *ctx, uint32_t ms);
 } XrConnv3HwOps;
 
 typedef struct XrConnv3Arbiter {
-    uint32_t          ref_mask;
-    uint32_t          ref_count;
-    XrConnv3WifiState wifi_state;
-    bool              is_qemu;
-    bool              fault_latched;
-    int32_t           fault_code;
-
-    /* Shadow electrical state */
-    bool              pmic_en_high;
-    bool              bt_rst_high;
-    bool              wf_rst_high;
-    bool              clk32k_on;
-    bool              bt_rst_observed_low_under_wifi;
-
-    /* Audit & invariant counters */
-    uint32_t          gpio113_writes;
-    uint32_t          gpio114_writes;
-    uint32_t          gpio115_writes;
-    uint32_t          clk32k_writes;
-    uint32_t          bt_attach_count;
-    uint32_t          bt_detach_count;
-    uint32_t          denied_while_wifi_active;
-    uint32_t          denied_while_wifi_bringup;
-    uint32_t          fault_trips;
+    uint32_t active_radios;
+    bool     wifi_owns_pmic;      /* true if EP_PMIC_EN was already high (Wi-Fi active) */
+    bool     bt_raised_pmic;      /* true ONLY if BT raised EP_PMIC_EN in standalone mode */
+    bool     bt_rst_high;         /* logical BT_RST state */
+    bool     bt_rst_phys;         /* last live EXT_PORTA physical readback of GPIO_114 */
+    bool     allow_standalone_pmic;
+    uint32_t wifi_wait_retries;
+    uint32_t pmic_touches_blocked;
+    uint32_t wf_rst_touches_blocked;
+    uint32_t bt_rst_raises;
+    uint32_t bt_rst_drops;
 } XrConnv3Arbiter;
 
-/* ============================================================================
- * 3. Pure Helpers (Freestanding Zero, Popcount, Hiword-Masked DR0/DR1 Encoder)
- * ============================================================================ */
-
-static inline void xr_connv3_memzero(void *dst, size_t n)
+static inline bool xr_connv3_is_valid_gpio_ver(uint32_t ver)
 {
-    volatile uint8_t *d = (volatile uint8_t *)dst;
-    if (!d) {
-        return;
-    }
-    for (size_t i = 0u; i < n; ++i) {
-        d[i] = 0u;
-    }
+    return (ver == XR_CONNV3_DW_GPIO_VER1) || (ver == XR_CONNV3_DW_GPIO_VER2);
 }
 
-static inline uint32_t xr_connv3_popcount_clients(uint32_t mask)
+static inline void xr_connv3_arbiter_init(XrConnv3Arbiter *arb,
+                                          bool allow_standalone_pmic)
 {
-    uint32_t cnt = 0u;
-    if ((mask & XR_CONNV3_CLIENT_WIFI) != 0u) cnt++;
-    if ((mask & XR_CONNV3_CLIENT_BT) != 0u)   cnt++;
-    return cnt;
+    if (!arb) {
+        return;
+    }
+    arb->active_radios          = 0u;
+    arb->wifi_owns_pmic         = false;
+    arb->bt_raised_pmic         = false;
+    arb->bt_rst_high            = false;
+    arb->bt_rst_phys            = false;
+    arb->allow_standalone_pmic  = allow_standalone_pmic;
+    arb->wifi_wait_retries      = 0u;
+    arb->pmic_touches_blocked   = 0u;
+    arb->wf_rst_touches_blocked = 0u;
+    arb->bt_rst_raises          = 0u;
+    arb->bt_rst_drops           = 0u;
 }
 
 /*
- * Encode XRING O1 custom DW APB GPIO DR0 (+0x08) / DR1 (+0x0C) hiword-masked
- * atomic single-bit write: bits [31:16] = write enable mask, bits [15:0] = data.
+ * Encode Synopsys/XRING dw_gpio hiword-masked DR write.
+ * Only the single addressed bit is modified in hardware; all other 15 bits in
+ * the bank half are masked off by hardware write-enable bits [31:16].
+ * Verified against platform/O1/DW_apb_gpio_header.h:
+ *   DR0 = 0x08 (bits 0..15), DR1 = 0x0C (bits 16..31).
  */
-static inline bool xr_connv3_encode_dw_gpio_dr(uint32_t bank_bit,
+static inline bool xr_connv3_encode_dw_gpio_dr(uint32_t bit,
                                                bool high,
-                                               uint32_t *out_reg_off,
-                                               uint32_t *out_val)
+                                               uint32_t *reg_off_out,
+                                               uint32_t *reg_val_out)
 {
-    if (bank_bit >= 32u || !out_reg_off || !out_val) {
+    if (!reg_off_out || !reg_val_out || bit >= 32u) {
         return false;
     }
-    uint32_t sub = bank_bit & 15u;
-    *out_reg_off = (bank_bit < 16u) ? XR_GPIO_REG_DR0 : XR_GPIO_REG_DR1;
-    *out_val = (1u << (sub + 16u)) | (high ? (1u << sub) : 0u);
+    if (bit < 16u) {
+        *reg_off_out = XR_CONNV3_DW_GPIO_DR0;
+        *reg_val_out = (1u << (16u + bit)) | (high ? (1u << bit) : 0u);
+    } else {
+        uint32_t sub = bit - 16u;
+        *reg_off_out = XR_CONNV3_DW_GPIO_DR1;
+        *reg_val_out = (1u << (16u + sub)) | (high ? (1u << sub) : 0u);
+    }
     return true;
 }
 
-static inline bool xr_connv3_wifi_guards_active(const XrConnv3Arbiter *arb)
+/*
+ * Register-level glitch-free DW_apb_gpio bank 4 output write matching
+ * pinctrl-xr-main.c:xr_gpio_direction_output() (L726-731) and
+ * XringPcie.cpp:cbGpioSet() (L728-731):
+ *   1. Hard-refuse bit 0 (XR_GPIO4_BIT_WF_RST).
+ *   2. Write hiword-masked DR0 (0x08) / DR1 (0x0C) FIRST.
+ *   3. Set DDR (0x04) output bit ONLY if not already 1.
+ */
+static inline bool xr_connv3_dw_gpio_write_pin(uint32_t (*rd32)(void *ctx, uint32_t off),
+                                               void (*wr32)(void *ctx, uint32_t off, uint32_t val),
+                                               void *ctx,
+                                               uint32_t bit,
+                                               bool high)
 {
-    if (!arb) {
+    if (!rd32 || !wr32 || bit >= 32u || bit == XR_GPIO4_BIT_WF_RST) {
+        return false;
+    }
+    uint32_t dr_off = 0u, dr_val = 0u;
+    if (!xr_connv3_encode_dw_gpio_dr(bit, high, &dr_off, &dr_val)) {
+        return false;
+    }
+    wr32(ctx, dr_off, dr_val);
+    uint32_t ddr = rd32(ctx, XR_CONNV3_DW_GPIO_DDR);
+    if ((ddr & (1u << bit)) == 0u) {
+        wr32(ctx, XR_CONNV3_DW_GPIO_DDR, ddr | (1u << bit));
+    }
+    return true;
+}
+
+/*
+ * Register-level guarded DW_apb_gpio bank 3 (0xEC128000) output write:
+ * STRICTLY allows ONLY bit 3 (PAD_GPIO_084 = BT_FIND_MY_PHONE / PowerOffBLE).
+ * Hard-refuses every other bit in dw_gpio3! Glitch-free DR0-before-DDR order.
+ */
+static inline bool xr_connv3_dw_gpio3_write_fmd_pin(uint32_t (*rd32)(void *ctx, uint32_t off),
+                                                    void (*wr32)(void *ctx, uint32_t off, uint32_t val),
+                                                    void *ctx,
+                                                    uint32_t bit,
+                                                    bool high)
+{
+    if (!rd32 || !wr32 || bit != XR_GPIO3_BIT_BT_FMD) {
+        return false;
+    }
+    uint32_t dr_off = 0u, dr_val = 0u;
+    if (!xr_connv3_encode_dw_gpio_dr(bit, high, &dr_off, &dr_val)) {
+        return false;
+    }
+    wr32(ctx, dr_off, dr_val);
+    uint32_t ddr = rd32(ctx, XR_CONNV3_DW_GPIO_DDR);
+    if ((ddr & (1u << bit)) == 0u) {
+        wr32(ctx, XR_CONNV3_DW_GPIO_DDR, ddr | (1u << bit));
+    }
+    return true;
+}
+
+/*
+ * Register-level DW_apb_gpio input-enable helper (e.g. PAD_GPIO_129 bit 16
+ * for Phase 1 uart3_4_rxd_init). Hard-refuses Wi-Fi/BT/PMIC control bits 0..2.
+ */
+static inline bool xr_connv3_dw_gpio_set_input_bit(uint32_t (*rd32)(void *ctx, uint32_t off),
+                                                   void (*wr32)(void *ctx, uint32_t off, uint32_t val),
+                                                   void *ctx,
+                                                   uint32_t bit)
+{
+    if (!rd32 || !wr32 || bit >= 32u ||
+        bit == XR_GPIO4_BIT_WF_RST ||
+        bit == XR_GPIO4_BIT_BT_RST ||
+        bit == XR_GPIO4_BIT_EP_PMIC_EN) {
+        return false;
+    }
+    uint32_t ddr = rd32(ctx, XR_CONNV3_DW_GPIO_DDR);
+    if ((ddr & (1u << bit)) != 0u) {
+        wr32(ctx, XR_CONNV3_DW_GPIO_DDR, ddr & ~(1u << bit));
+    }
+    return true;
+}
+
+/*
+ * Check whether XringPcie is currently inside its early dw_gpio4 setup window.
+ * Returns true if safe for BT to perform a bit-1-only dw_gpio4 operation.
+ */
+static inline bool xr_connv3_pcie_stage_safe_for_bt(uint32_t pcie_stage)
+{
+    return (pcie_stage == 0u) ||
+           (pcie_stage >= XR_CONNV3_PCIE_STAGE_READY) ||
+           (pcie_stage == XR_CONNV3_PCIE_STAGE_QEMU);
+}
+
+/*
+ * Strict cold-boot Wi-Fi 7 readiness barrier (bt@2.7):
+ *   - When XringPcie/Wi-Fi 7 is enabled (pcie_expected == true), NEVER return true
+ *     for pcie_stage 0..6 (eliminating any cold-boot dw_gpio4 / BAR0 race with XringPcie!).
+ *   - Waits until PCIe1 stage >= 7, MT6639 VID/DID enumerated, AND Wi-Fi STA activation
+ *     completed (stats[3] bit 23 == 1), with a 5 s fallback after stage >= 7 in case Wi-Fi
+ *     FW is absent so BT can still bring up cleanly without hanging.
+ */
+static inline bool xr_connv3_wifi_boot_ready(bool pcie_expected,
+                                             uint32_t pcie_stage,
+                                             uint32_t ep_vid_did,
+                                             uint32_t wifi_stats3,
+                                             uint32_t pcie7_elapsed_ms)
+{
+    if (!pcie_expected) {
+        return xr_connv3_pcie_stage_safe_for_bt(pcie_stage);
+    }
+    if (pcie_stage < XR_CONNV3_PCIE_STAGE_READY ||
+        pcie_stage == XR_CONNV3_PCIE_STAGE_QEMU ||
+        ep_vid_did != XR_CONNV3_MT6639_VID_DID) {
+        return false;
+    }
+    if ((wifi_stats3 & XR_CONNV3_WIFI_STA_READY_BIT) != 0u) {
         return true;
     }
-    return (arb->wifi_state != XR_CONNV3_WIFI_OFF) ||
-           ((arb->ref_mask & XR_CONNV3_CLIENT_WIFI) != 0u);
+    return pcie7_elapsed_ms >= XR_CONNV3_WIFI_FALLBACK_MS;
 }
-
-/* PCIe1 Wi-Fi 7 (`XringPcie.cpp`) live telemetry constants */
-#define XR_CONNV3_PCIE1_MT6639_VID_DID  0x663914C3u
-#define XR_CONNV3_PCIE1_STAGE_READY     7u
-#define XR_CONNV3_PCIE1_QEMU_STANDBY    0x00FF0000u
-#define XR_CONNV3_PCIE1_STAGE_QEMU      0xFFu
 
 /*
- * Classify live PCIe1 Wi-Fi 7 bring-up/active state from `xring_pcie1_stats[0..1]`,
- * boot-arg `xring-pcie`, QEMU mode, and optional read-only dw_gpio4 EXT_PORTA sample.
- *
- * Critical co-existence invariant:
- *   When `xring-pcie=1` is present in boot-args on real silicon, `pcieBringUpThread`
- *   sleeps 3.5s and then toggles GPIO_115/113 BEFORE calling `publishStats()` (so
- *   `s0 == 0` throughout that entire window). Treat `pcie_boot_enabled && !is_qemu
- *   && s0 == 0` as XR_CONNV3_WIFI_BRINGING_UP (fail-closed BUSY, ZERO GPIO writes).
- *   Conversely, `s0 == 0x00FF0000` (stage 0xFF) is QEMU standby and is NEVER active.
+ * Read-only hardware snapshot of MT6639 combo GPIO state.
  */
-static inline XrConnv3WifiState xr_connv3_classify_pcie1_wifi_state(
-    bool pcie_boot_enabled,
-    bool is_qemu,
-    uint32_t s0,
-    uint32_t s1,
-    bool hw_gpio_sampled,
-    bool hw_wf_rst_high,
-    bool hw_pmic_en_high,
-    XrConnv3WifiState latched_state)
+static inline int xr_connv3_probe_live_state(XrConnv3Arbiter *arb,
+                                             const XrConnv3HwOps *ops,
+                                             uint32_t *wf_rst_out,
+                                             uint32_t *bt_rst_out,
+                                             uint32_t *pmic_en_out)
 {
-    uint32_t stage = (s0 >> 16u) & 0xFFFFu;
-
-    if (is_qemu || s0 == XR_CONNV3_PCIE1_QEMU_STANDBY || stage == XR_CONNV3_PCIE1_STAGE_QEMU) {
-        return XR_CONNV3_WIFI_OFF;
-    }
-    if (stage == XR_CONNV3_PCIE1_STAGE_READY && s1 == XR_CONNV3_PCIE1_MT6639_VID_DID) {
-        return XR_CONNV3_WIFI_ACTIVE;
-    }
-    if (pcie_boot_enabled && s0 == 0u) {
-        return XR_CONNV3_WIFI_BRINGING_UP;
-    }
-    if (stage >= 1u && stage < XR_CONNV3_PCIE1_STAGE_READY) {
-        return XR_CONNV3_WIFI_BRINGING_UP;
-    }
-    if (hw_gpio_sampled && hw_wf_rst_high && hw_pmic_en_high) {
-        return XR_CONNV3_WIFI_ACTIVE;
-    }
-    if (stage == 0u && (s0 & 0xFFFFu) != 0u) {
-        /* Explicit early-abort error published by pcieBringUpThread (e.g. mapAllWindows fail) */
-        return XR_CONNV3_WIFI_OFF;
-    }
-    return latched_state;
-}
-
-/* ============================================================================
- * 4. Lifecycle, Wi-Fi Synchronization & Reference-Counted BT Arbitration
- * ============================================================================ */
-
-static inline void xr_connv3_init(XrConnv3Arbiter *arb, bool is_qemu)
-{
-    if (!arb) {
-        return;
-    }
-    xr_connv3_memzero(arb, sizeof(*arb));
-    arb->is_qemu = is_qemu;
-    arb->wifi_state = XR_CONNV3_WIFI_OFF;
-}
-
-static inline void xr_connv3_sync_external_wifi(XrConnv3Arbiter *arb,
-                                                XrConnv3WifiState state)
-{
-    if (!arb) {
-        return;
-    }
-    arb->wifi_state = state;
-    if (state == XR_CONNV3_WIFI_ACTIVE) {
-        arb->ref_mask |= XR_CONNV3_CLIENT_WIFI;
-        arb->pmic_en_high = true;
-        arb->wf_rst_high = true;
-        arb->clk32k_on = true;
-    } else if (state == XR_CONNV3_WIFI_OFF) {
-        arb->ref_mask &= ~XR_CONNV3_CLIENT_WIFI;
-    }
-    arb->ref_count = xr_connv3_popcount_clients(arb->ref_mask);
-}
-
-static inline void xr_connv3_poll_live_wifi(XrConnv3Arbiter *arb,
-                                            const XrConnv3HwOps *ops)
-{
-    XrConnv3WifiState live = XR_CONNV3_WIFI_OFF;
-    if (!arb || !ops || !ops->query_wifi_state) {
-        return;
-    }
-    if (ops->query_wifi_state(ops->ctx, &live)) {
-        xr_connv3_sync_external_wifi(arb, live);
-    }
-}
-
-static inline XrConnv3Status xr_connv3_wifi_begin_bringup(XrConnv3Arbiter *arb)
-{
-    if (!arb) {
+    if (!arb || !ops || !ops->gpio_read) {
         return XR_CONNV3_ERR_ARG;
     }
-    if (arb->is_qemu) {
-        return XR_CONNV3_ERR_QEMU_BYPASS;
+    uint32_t wf = 0u, bt = 0u, pmic = 0u;
+    if (!ops->gpio_read(ops->ctx, XR_PAD_GPIO_WF_RST, &wf) ||
+        !ops->gpio_read(ops->ctx, XR_PAD_GPIO_BT_RST, &bt) ||
+        !ops->gpio_read(ops->ctx, XR_PAD_GPIO_EP_PMIC_EN, &pmic)) {
+        return XR_CONNV3_ERR_GPIO_FAIL;
     }
-    if (arb->fault_latched) {
-        return XR_CONNV3_ERR_FAULT_LATCHED;
-    }
-    arb->wifi_state = XR_CONNV3_WIFI_BRINGING_UP;
-    return XR_CONNV3_OK;
-}
-
-static inline XrConnv3Status xr_connv3_wifi_finish_bringup(XrConnv3Arbiter *arb,
-                                                           bool success)
-{
-    if (!arb) {
-        return XR_CONNV3_ERR_ARG;
-    }
-    if (success) {
-        xr_connv3_sync_external_wifi(arb, XR_CONNV3_WIFI_ACTIVE);
+    if (wf != 0u) {
+        arb->active_radios |= XR_CONNV3_RADIO_WIFI;
     } else {
-        xr_connv3_sync_external_wifi(arb, XR_CONNV3_WIFI_OFF);
+        arb->active_radios &= ~XR_CONNV3_RADIO_WIFI;
     }
+    if (pmic != 0u && !arb->bt_raised_pmic) {
+        arb->wifi_owns_pmic = true;
+    }
+    arb->bt_rst_high = (bt != 0u);
+    arb->bt_rst_phys = (bt != 0u);
+    if (wf_rst_out)  *wf_rst_out  = (wf != 0u) ? 1u : 0u;
+    if (bt_rst_out)  *bt_rst_out  = (bt != 0u) ? 1u : 0u;
+    if (pmic_en_out) *pmic_en_out = (pmic != 0u) ? 1u : 0u;
     return XR_CONNV3_OK;
-}
-
-static inline XrConnv3Status xr_connv3_wifi_release(XrConnv3Arbiter *arb,
-                                                    const XrConnv3HwOps *ops)
-{
-    if (!arb) {
-        return XR_CONNV3_ERR_ARG;
-    }
-    if (arb->is_qemu) {
-        return XR_CONNV3_ERR_QEMU_BYPASS;
-    }
-    if ((arb->ref_mask & XR_CONNV3_CLIENT_WIFI) == 0u &&
-        arb->wifi_state == XR_CONNV3_WIFI_OFF) {
-        return XR_CONNV3_ERR_ALREADY_RELEASED;
-    }
-
-    arb->ref_mask &= ~XR_CONNV3_CLIENT_WIFI;
-    arb->wifi_state = XR_CONNV3_WIFI_OFF;
-    arb->ref_count = xr_connv3_popcount_clients(arb->ref_mask);
-
-    /* Only drop shared power/clock when the LAST client (ref_count == 0) exits */
-    if (arb->ref_count == 0u && ops) {
-        if (ops->clk32k_set && arb->clk32k_on) {
-            (void)ops->clk32k_set(ops->ctx, false);
-            arb->clk32k_writes++;
-            arb->clk32k_on = false;
-        }
-        if (ops->gpio_set_input_pd && arb->bt_rst_high) {
-            (void)ops->gpio_set_input_pd(ops->ctx, XR_PAD_GPIO_BT_RST);
-            arb->gpio114_writes++;
-            arb->bt_rst_high = false;
-        }
-        if (ops->gpio_set_output && arb->pmic_en_high) {
-            (void)ops->gpio_set_output(ops->ctx, XR_PAD_GPIO_EP_PMIC_EN, false);
-            arb->gpio115_writes++;
-            arb->pmic_en_high = false;
-        }
-    }
-    return XR_CONNV3_OK;
-}
-
-static inline void xr_connv3_trip_fault(XrConnv3Arbiter *arb, int32_t code)
-{
-    if (!arb) {
-        return;
-    }
-    /* Never drop shared rails on fault (protects active Wi-Fi unconditionally). */
-    arb->fault_latched = true;
-    arb->fault_code = code;
-    arb->fault_trips++;
-}
-
-static inline void xr_connv3_clear_fault(XrConnv3Arbiter *arb)
-{
-    if (!arb) {
-        return;
-    }
-    arb->fault_latched = false;
-    arb->fault_code = 0;
 }
 
 /*
- * Acquire MT6639 combo resources for Bluetooth.
- * - Wi-Fi BRINGING_UP -> immediate deny (BUSY), ZERO GPIO writes.
- * - Wi-Fi ACTIVE      -> ref_count 1->2, read-only PMIC_EN verification,
- *                        ZERO writes to GPIO_113/114/115 or clk_32k_o2!
- * - Wi-Fi OFF (0->1)  -> standalone power-up: PMIC_EN(115) -> 5ms ->
- *                        BT_RST(114) -> 100ms -> clk_32k_o2.
+ * Guarded single-pin write helper enforcing coexistence red lines.
  */
-static inline XrConnv3Status xr_connv3_bt_acquire(XrConnv3Arbiter *arb,
-                                                  const XrConnv3HwOps *ops)
+static inline int xr_connv3_guarded_gpio_write(XrConnv3Arbiter *arb,
+                                               const XrConnv3HwOps *ops,
+                                               uint32_t pad,
+                                               bool high)
 {
-    if (!arb) {
+    if (!arb || !ops || !ops->gpio_write) {
         return XR_CONNV3_ERR_ARG;
     }
-    if (arb->is_qemu) {
-        return XR_CONNV3_ERR_QEMU_BYPASS;
+    if (pad == XR_PAD_GPIO_WF_RST) {
+        arb->wf_rst_touches_blocked++;
+        return XR_CONNV3_ERR_FORBIDDEN_PIN;
     }
-    if (arb->fault_latched) {
-        return XR_CONNV3_ERR_FAULT_LATCHED;
-    }
-
-    xr_connv3_poll_live_wifi(arb, ops);
-
-    if (arb->wifi_state == XR_CONNV3_WIFI_BRINGING_UP) {
-        arb->denied_while_wifi_bringup++;
-        return XR_CONNV3_ERR_WIFI_BRINGUP_BUSY;
-    }
-
-    /* Idempotent when BT already holds a reference */
-    if ((arb->ref_mask & XR_CONNV3_CLIENT_BT) != 0u) {
-        return XR_CONNV3_OK;
-    }
-
-    /* HARD RED LINE: Wi-Fi is active -> ZERO writes to GPIO 113/114/115 or clk32k */
-    if (xr_connv3_wifi_guards_active(arb)) {
-        if (ops && ops->gpio_read_pin) {
-            uint32_t pmic_val = 0u;
-            uint32_t btrst_val = 0u;
-            if (!ops->gpio_read_pin(ops->ctx, XR_PAD_GPIO_EP_PMIC_EN, &pmic_val) ||
-                pmic_val == 0u) {
-                return XR_CONNV3_ERR_PMIC_NOT_HIGH;
-            }
-            arb->pmic_en_high = true;
-            if (ops->gpio_read_pin(ops->ctx, XR_PAD_GPIO_BT_RST, &btrst_val)) {
-                arb->bt_rst_high = (btrst_val != 0u);
-                arb->bt_rst_observed_low_under_wifi = (btrst_val == 0u);
-            }
+    if (pad == XR_PAD_GPIO_EP_PMIC_EN) {
+        if (arb->wifi_owns_pmic || ((arb->active_radios & XR_CONNV3_RADIO_WIFI) != 0u)) {
+            arb->pmic_touches_blocked++;
+            return XR_CONNV3_ERR_FORBIDDEN_PIN;
         }
-        arb->ref_mask |= XR_CONNV3_CLIENT_BT;
-        arb->ref_count = xr_connv3_popcount_clients(arb->ref_mask);
-        arb->bt_attach_count++;
-        return XR_CONNV3_OK;
+        if (!arb->allow_standalone_pmic) {
+            arb->pmic_touches_blocked++;
+            return XR_CONNV3_ERR_FORBIDDEN_PIN;
+        }
     }
+    if (!ops->gpio_write(ops->ctx, pad, high)) {
+        return XR_CONNV3_ERR_GPIO_FAIL;
+    }
+    return XR_CONNV3_OK;
+}
 
-    /* Standalone 0 -> 1 bring-up (Wi-Fi strictly OFF, ref_count == 0) */
-    if (!ops || !ops->gpio_set_output) {
+/*
+ * Wi-Fi-Safe MT6639 Bluetooth Power-On (Raises ONLY PAD_GPIO_114 BT_RST when
+ * Wi-Fi is active; never touches GPIO_113 WF_RST or GPIO_115 EP_PMIC_EN).
+ *
+ * Caller MUST have already:
+ *   1. Configured host dwuart3 (115200 8N1, MCR=DTR|RTS|OUT2 -> RTS_N=LOW).
+ *   2. Configured Phase 1 pinmux (UART3_TXD/CTS/RTS -> UART3_4; UART3_RXD -> GPIO PD input).
+ *
+ * When force_clean_reset_pulse=true, explicitly drives PAD_GPIO_114 output-LOW
+ * for 50 ms (SUBSYS_RESET_GPIO_DELAY_TIME) so MT6639 always sees a clean driven
+ * LOW->HIGH transition while UART3_TXD=HIGH and UART3_RTS_N=LOW, then waits
+ * 150 ms for BGF ROM settle and verifies physical EXT_PORTA bit 1 == 1.
+ */
+static inline int xr_connv3_bt_power_on(XrConnv3Arbiter *arb,
+                                        const XrConnv3HwOps *ops,
+                                        uint32_t pcie_stage,
+                                        bool force_clean_reset_pulse)
+{
+    if (!arb || !ops || !ops->gpio_read || !ops->gpio_write) {
         return XR_CONNV3_ERR_ARG;
     }
-
-    if (!ops->gpio_set_output(ops->ctx, XR_PAD_GPIO_EP_PMIC_EN, true)) {
-        xr_connv3_trip_fault(arb, XR_CONNV3_ERR_HW_OP_FAILED);
-        return XR_CONNV3_ERR_HW_OP_FAILED;
-    }
-    arb->gpio115_writes++;
-    arb->pmic_en_high = true;
-    if (ops->delay_us) {
-        ops->delay_us(ops->ctx, XR_CONNV3_PMIC_EN_SETTLE_US);
+    if (!xr_connv3_pcie_stage_safe_for_bt(pcie_stage)) {
+        arb->wifi_wait_retries++;
+        return XR_CONNV3_ERR_WIFI_BUSY;
     }
 
-    if (!ops->gpio_set_output(ops->ctx, XR_PAD_GPIO_BT_RST, true)) {
-        (void)ops->gpio_set_output(ops->ctx, XR_PAD_GPIO_EP_PMIC_EN, false);
-        arb->gpio115_writes++;
-        arb->pmic_en_high = false;
-        xr_connv3_trip_fault(arb, XR_CONNV3_ERR_HW_OP_FAILED);
-        return XR_CONNV3_ERR_HW_OP_FAILED;
+    uint32_t wf = 0u, bt = 0u, pmic = 0u;
+    int rc = xr_connv3_probe_live_state(arb, ops, &wf, &bt, &pmic);
+    if (rc != XR_CONNV3_OK) {
+        return rc;
     }
-    arb->gpio114_writes++;
+
+    if (pmic != 0u) {
+        /*
+         * Second-radio case (normal O81A path with Wi-Fi 7 running):
+         * MT6376 PMIC (GPIO_115) and clk_32k_o2 are ALREADY ON.
+         * NEVER touch GPIO_115, GPIO_113, or clk_32k_o2!
+         */
+        arb->wifi_owns_pmic = true;
+    } else {
+        /* Standalone BT (Wi-Fi off and EP_PMIC_EN low) */
+        if (wf != 0u) {
+            arb->pmic_touches_blocked++;
+            return XR_CONNV3_ERR_FORBIDDEN_PIN;
+        }
+        if (!arb->allow_standalone_pmic) {
+            return XR_CONNV3_ERR_PMIC_OFF;
+        }
+        rc = xr_connv3_guarded_gpio_write(arb, ops, XR_PAD_GPIO_EP_PMIC_EN, true);
+        if (rc != XR_CONNV3_OK) {
+            return rc;
+        }
+        arb->bt_raised_pmic = true;
+        if (ops->sleep_ms) {
+            ops->sleep_ms(ops->ctx, 20u); /* MT6376 rail settle (f1_pmic.c) */
+        }
+    }
+
+    /*
+     * Clean driven-LOW reset hold (50 ms SUBSYS_RESET_GPIO_DELAY_TIME) whenever
+     * requested (matching btmtk_set_gpio_default() before bt_rst_on), guaranteeing
+     * a crisp driven LOW->HIGH edge on PAD_GPIO_114 even if UEFI left it input-PD!
+     */
+    if (force_clean_reset_pulse) {
+        rc = xr_connv3_guarded_gpio_write(arb, ops, XR_PAD_GPIO_BT_RST, false);
+        if (rc != XR_CONNV3_OK) {
+            return rc;
+        }
+        arb->bt_rst_high = false;
+        arb->bt_rst_phys = false;
+        arb->bt_rst_drops++;
+        if (ops->sleep_ms) {
+            ops->sleep_ms(ops->ctx, XR_CONNV3_BT_RST_LOW_HOLD_MS);
+        }
+    }
+
+    /* Raise ONLY PAD_GPIO_114 (BT_RST) */
+    rc = xr_connv3_guarded_gpio_write(arb, ops, XR_PAD_GPIO_BT_RST, true);
+    if (rc != XR_CONNV3_OK) {
+        return rc;
+    }
+    arb->bt_rst_raises++;
+
+    /* Mandatory >=100 ms (150 ms with margin) BGF boot ROM settle before Phase 2 RXD */
+    if (ops->sleep_ms) {
+        ops->sleep_ms(ops->ctx, XR_CONNV3_BT_RST_HIGH_SETTLE_MS);
+    }
+
+    /* Verify live physical EXT_PORTA bit 1 actually went HIGH on silicon! */
+    uint32_t bt_rb = 0u;
+    if (!ops->gpio_read(ops->ctx, XR_PAD_GPIO_BT_RST, &bt_rb) || bt_rb == 0u) {
+        arb->bt_rst_high = false;
+        arb->bt_rst_phys = false;
+        return XR_CONNV3_ERR_GPIO_FAIL;
+    }
     arb->bt_rst_high = true;
-    if (ops->delay_us) {
-        ops->delay_us(ops->ctx, XR_CONNV3_BT_RST_SETTLE_US);
-    }
-
-    if (ops->clk32k_set) {
-        if (ops->clk32k_set(ops->ctx, true) != 0) {
-            if (ops->gpio_set_input_pd) {
-                (void)ops->gpio_set_input_pd(ops->ctx, XR_PAD_GPIO_BT_RST);
-            } else {
-                (void)ops->gpio_set_output(ops->ctx, XR_PAD_GPIO_BT_RST, false);
-            }
-            arb->gpio114_writes++;
-            arb->bt_rst_high = false;
-            (void)ops->gpio_set_output(ops->ctx, XR_PAD_GPIO_EP_PMIC_EN, false);
-            arb->gpio115_writes++;
-            arb->pmic_en_high = false;
-            xr_connv3_trip_fault(arb, XR_CONNV3_ERR_HW_OP_FAILED);
-            return XR_CONNV3_ERR_HW_OP_FAILED;
-        }
-        arb->clk32k_writes++;
-        arb->clk32k_on = true;
-    }
-
-    arb->ref_mask |= XR_CONNV3_CLIENT_BT;
-    arb->ref_count = xr_connv3_popcount_clients(arb->ref_mask);
-    arb->bt_attach_count++;
+    arb->bt_rst_phys = true;
+    arb->active_radios |= XR_CONNV3_RADIO_BT;
     return XR_CONNV3_OK;
 }
 
 /*
- * Release Bluetooth's reference.
- * - If Wi-Fi is active or bringing up: ZERO writes to GPIO 113/114/115 or clk32k!
- * - If Wi-Fi is OFF (last ref 1 -> 0): cleanly drops clk32k, BT_RST(114), PMIC_EN(115).
+ * Wi-Fi-Safe MT6639 Bluetooth Power-Off:
+ *   - Pulls ONLY PAD_GPIO_114 (BT_RST) low.
+ *   - Drops PAD_GPIO_115 (EP_PMIC_EN) ONLY if BT itself raised it in standalone
+ *     mode AND Wi-Fi is still inactive. Never touches GPIO_115 if Wi-Fi is up.
  */
-static inline XrConnv3Status xr_connv3_bt_release(XrConnv3Arbiter *arb,
-                                                  const XrConnv3HwOps *ops)
+static inline int xr_connv3_bt_power_off(XrConnv3Arbiter *arb,
+                                         const XrConnv3HwOps *ops,
+                                         uint32_t pcie_stage)
 {
-    if (!arb) {
+    if (!arb || !ops || !ops->gpio_read || !ops->gpio_write) {
         return XR_CONNV3_ERR_ARG;
     }
-    if (arb->is_qemu) {
-        return XR_CONNV3_ERR_QEMU_BYPASS;
-    }
-    if ((arb->ref_mask & XR_CONNV3_CLIENT_BT) == 0u) {
-        return XR_CONNV3_ERR_ALREADY_RELEASED;
+    if (!xr_connv3_pcie_stage_safe_for_bt(pcie_stage)) {
+        arb->wifi_wait_retries++;
+        return XR_CONNV3_ERR_WIFI_BUSY;
     }
 
-    xr_connv3_poll_live_wifi(arb, ops);
-
-    arb->ref_mask &= ~XR_CONNV3_CLIENT_BT;
-    arb->ref_count = xr_connv3_popcount_clients(arb->ref_mask);
-    arb->bt_detach_count++;
-
-    /* HARD RED LINE: Wi-Fi still holds or is acquiring the chip -> ZERO GPIO writes */
-    if (xr_connv3_wifi_guards_active(arb)) {
-        return XR_CONNV3_OK;
+    uint32_t wf = 0u, bt = 0u, pmic = 0u;
+    int rc = xr_connv3_probe_live_state(arb, ops, &wf, &bt, &pmic);
+    if (rc != XR_CONNV3_OK) {
+        return rc;
     }
 
-    /* Standalone last-client 1 -> 0 teardown */
-    if (ops) {
-        if (ops->clk32k_set && arb->clk32k_on) {
-            (void)ops->clk32k_set(ops->ctx, false);
-            arb->clk32k_writes++;
-            arb->clk32k_on = false;
-        }
-        if (arb->bt_rst_high) {
-            if (ops->gpio_set_input_pd) {
-                (void)ops->gpio_set_input_pd(ops->ctx, XR_PAD_GPIO_BT_RST);
-            } else if (ops->gpio_set_output) {
-                (void)ops->gpio_set_output(ops->ctx, XR_PAD_GPIO_BT_RST, false);
-            }
-            arb->gpio114_writes++;
-            arb->bt_rst_high = false;
-        }
-        if (ops->gpio_set_output && arb->pmic_en_high) {
-            (void)ops->gpio_set_output(ops->ctx, XR_PAD_GPIO_EP_PMIC_EN, false);
-            arb->gpio115_writes++;
-            arb->pmic_en_high = false;
-        }
+    rc = xr_connv3_guarded_gpio_write(arb, ops, XR_PAD_GPIO_BT_RST, false);
+    if (rc != XR_CONNV3_OK) {
+        return rc;
     }
-    return XR_CONNV3_OK;
-}
-
-/*
- * Arbitrate BT reset requests (both L0.5 subsys reset and L0 whole-chip reset).
- * HARD RED LINE: Always denied when Wi-Fi is active or bringing up (ZERO GPIO writes).
- */
-static inline XrConnv3Status xr_connv3_request_bt_reset(XrConnv3Arbiter *arb,
-                                                        const XrConnv3HwOps *ops,
-                                                        bool is_whole_chip_reset)
-{
-    if (!arb) {
-        return XR_CONNV3_ERR_ARG;
-    }
-    if (arb->is_qemu) {
-        return XR_CONNV3_ERR_QEMU_BYPASS;
-    }
-    if (arb->fault_latched) {
-        return XR_CONNV3_ERR_FAULT_LATCHED;
-    }
-
-    xr_connv3_poll_live_wifi(arb, ops);
-
-    if (arb->wifi_state == XR_CONNV3_WIFI_BRINGING_UP) {
-        arb->denied_while_wifi_bringup++;
-        return XR_CONNV3_ERR_WIFI_BRINGUP_BUSY;
-    }
-    if (xr_connv3_wifi_guards_active(arb)) {
-        arb->denied_while_wifi_active++;
-        return XR_CONNV3_ERR_RESET_DENIED_WIFI_ACTIVE;
-    }
-
-    if (!ops || !ops->gpio_set_output) {
-        return XR_CONNV3_ERR_ARG;
-    }
-
-    /* Wi-Fi is OFF: safe standalone reset pulse */
-    if (is_whole_chip_reset) {
-        if (!ops->gpio_set_output(ops->ctx, XR_PAD_GPIO_EP_PMIC_EN, false)) {
-            return XR_CONNV3_ERR_HW_OP_FAILED;
-        }
-        arb->gpio115_writes++;
-        arb->pmic_en_high = false;
-        if (ops->delay_us) {
-            ops->delay_us(ops->ctx, XR_CONNV3_BT_RST_PULSE_US);
-        }
-        if (!ops->gpio_set_output(ops->ctx, XR_PAD_GPIO_EP_PMIC_EN, true)) {
-            return XR_CONNV3_ERR_HW_OP_FAILED;
-        }
-        arb->gpio115_writes++;
-        arb->pmic_en_high = true;
-        if (ops->delay_us) {
-            ops->delay_us(ops->ctx, XR_CONNV3_PMIC_EN_SETTLE_US);
-        }
-    }
-
-    if (!ops->gpio_set_output(ops->ctx, XR_PAD_GPIO_BT_RST, false)) {
-        return XR_CONNV3_ERR_HW_OP_FAILED;
-    }
-    arb->gpio114_writes++;
     arb->bt_rst_high = false;
-    if (ops->delay_us) {
-        ops->delay_us(ops->ctx, XR_CONNV3_BT_RST_PULSE_US);
+    arb->bt_rst_drops++;
+    arb->active_radios &= ~XR_CONNV3_RADIO_BT;
+
+    uint32_t bt_rb = 0u;
+    if (ops->gpio_read(ops->ctx, XR_PAD_GPIO_BT_RST, &bt_rb)) {
+        arb->bt_rst_phys = (bt_rb != 0u);
+    } else {
+        arb->bt_rst_phys = false;
     }
-    if (!ops->gpio_set_output(ops->ctx, XR_PAD_GPIO_BT_RST, true)) {
-        return XR_CONNV3_ERR_HW_OP_FAILED;
-    }
-    arb->gpio114_writes++;
-    arb->bt_rst_high = true;
-    if (ops->delay_us) {
-        ops->delay_us(ops->ctx, XR_CONNV3_BT_RST_SETTLE_US);
+
+    /* Drop shared PMIC ONLY if BT raised it standalone AND Wi-Fi is confirmed off */
+    if (arb->bt_raised_pmic && !arb->wifi_owns_pmic && wf == 0u) {
+        if (ops->sleep_ms) {
+            ops->sleep_ms(ops->ctx, 10u);
+        }
+        (void)xr_connv3_guarded_gpio_write(arb, ops, XR_PAD_GPIO_EP_PMIC_EN, false);
+        arb->bt_raised_pmic = false;
     }
     return XR_CONNV3_OK;
 }
@@ -603,4 +514,4 @@ static inline XrConnv3Status xr_connv3_request_bt_reset(XrConnv3Arbiter *arb,
 }
 #endif
 
-#endif /* XRING_CONNV3_ARBITER_CORE_H */
+#endif /* XRING_CONNV3_ARBITER_CORE_V2_H */

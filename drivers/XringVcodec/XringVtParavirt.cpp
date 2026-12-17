@@ -429,7 +429,7 @@ bool AppleVideoToolboxParavirtualizationDriver::start(IOService *provider)
     setProperty("IOUserClientClass", "AppleVideoToolboxParavirtualizationUserClient");
     setProperty("NativeSandboxGrantProcess", XRING_VCODEC_VTPV_ENC_GRANT_PROCS);
     setProperty("UniXNUWave4Mode", gVtPolicy.vt_enc_loopback ? "loopback" : "wire-only");
-    setProperty("VTHostBuildVersion", "UniXNU xring-wave4+vcodec-hw-v1.3");
+    setProperty("VTHostBuildVersion", "UniXNU xring-wave4+vcodec-hw-v2.6");
     return true;
 }
 

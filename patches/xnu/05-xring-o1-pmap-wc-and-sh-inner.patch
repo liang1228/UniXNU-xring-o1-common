@@ -1,0 +1,75 @@
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -11036,7 +11036,9 @@
+ 				pmap_update_pp_attr_wimg_bits_locked(pai, cacheattr);
+ 			}
+ 
+-			if (wimg_bits_new == VM_WIMG_RT && wimg_bits_prev != VM_WIMG_RT) {
++			if ((wimg_bits_new == VM_WIMG_RT && wimg_bits_prev != VM_WIMG_RT) ||
++			    ((wimg_bits_new == VM_WIMG_WCOMB || wimg_bits_new == VM_WIMG_IO) &&
++			     wimg_bits_prev != wimg_bits_new)) {
+ 				rt_cache_flush_pass_needed = true;
+ 			}
+ 
+@@ -11118,7 +11120,9 @@
+ 		 * cache fills that defeat the uncacheable requirement of the RT memory type.
+ 		 * In those cases, strong DSB must instead be employed to drain the prefetcher.
+ 		 */
+-		arm64_sync_tlb((cacheattr & VM_WIMG_MASK) == VM_WIMG_RT);
++		arm64_sync_tlb((cacheattr & VM_WIMG_MASK) == VM_WIMG_RT ||
++		    (cacheattr & VM_WIMG_MASK) == VM_WIMG_WCOMB ||
++		    (cacheattr & VM_WIMG_MASK) == VM_WIMG_IO);
+ #endif
+ 
+ 		if (rt_cache_flush_pass_needed) {
+@@ -11164,7 +11168,12 @@
+ 				panic("%s: page is not managed; addr: 0x%016llx", __func__, paddr);
+ 			}
+ 
+-			CleanPoC_DcacheRegion_Force_nopreempt_nohid(phystokv(paddr), PAGE_SIZE);
++			if ((cacheattr & VM_WIMG_MASK) == VM_WIMG_WCOMB ||
++			    (cacheattr & VM_WIMG_MASK) == VM_WIMG_IO) {
++				FlushPoC_DcacheRegion(phystokv(paddr), PAGE_SIZE);
++			} else {
++				CleanPoC_DcacheRegion_Force_nopreempt_nohid(phystokv(paddr), PAGE_SIZE);
++			}
+ 
+ 			page_index++;
+ 
+--- a/osfmk/arm64/proc_reg.h
++++ b/osfmk/arm64/proc_reg.h
+@@ -1146,18 +1146,18 @@
+ #endif /* HAS_16BIT_ASID */
+ 
+ #define TCR_EL1_BASE \
+-	(TCR_IPS_VALUE | TCR_SH0_OUTER | TCR_ORGN0_WRITEBACK |         \
++	(TCR_IPS_VALUE | TCR_SH0_INNER | TCR_ORGN0_WRITEBACK |         \
+ 	 TCR_IRGN0_WRITEBACK | (T0SZ_BOOT << TCR_T0SZ_SHIFT) |          \
+-	 TCR_SH1_OUTER | TCR_ORGN1_WRITEBACK | \
++	 TCR_SH1_INNER | TCR_ORGN1_WRITEBACK | \
+ 	 TCR_IRGN1_WRITEBACK | (TCR_TG1_GRANULE_SIZE) |                 \
+ 	 TCR_TBI0_TOPBYTE_IGNORED | (TCR_TBID0_ENABLE) | TCR_E0PD_VALUE | \
+ 	 TCR_EL1_DTBI | TCR_EL1_ASID | TCR_EL1_EXTRA)
+ 
+ #if __ARM64_PMAP_SUBPAGE_L1__ && CONFIG_SPTM
+ #define TCR_EL1_BASE_BOOT \
+-	(TCR_IPS_VALUE | TCR_SH0_OUTER | TCR_ORGN0_WRITEBACK |         \
++	(TCR_IPS_VALUE | TCR_SH0_INNER | TCR_ORGN0_WRITEBACK |         \
+ 	 TCR_IRGN0_WRITEBACK | (T0SZ_EARLY_BOOT << TCR_T0SZ_SHIFT) |          \
+-	 TCR_SH1_OUTER | TCR_ORGN1_WRITEBACK | \
++	 TCR_SH1_INNER | TCR_ORGN1_WRITEBACK | \
+ 	 TCR_IRGN1_WRITEBACK | (TCR_TG1_GRANULE_SIZE) |                 \
+ 	 TCR_TBI0_TOPBYTE_IGNORED | (TCR_TBID0_ENABLE) | TCR_E0PD_VALUE | \
+ 	 TCR_EL1_DTBI | TCR_EL1_ASID | TCR_EL1_EXTRA)
+@@ -1834,7 +1834,10 @@
+ #define SH_NONE         0x0 /* Non shareable  */
+ #define SH_NONE         0x0 /* Device shareable */
+ #define SH_DEVICE       0x2 /* Normal memory Inner non shareable - Outer non shareable */
+-#define SH_OUTER_MEMORY 0x2 /* Normal memory Inner shareable - Outer shareable */
++/* violin (XRING O1, 0034-x1e-inner-shareable-normal-memory): Android Linux 6.18 on this
++ * exact DSU-120 silicon maps 100% Normal WB memory Inner Shareable (SH=0x3) across all 7
++ * non-coherent DMA masters. SH_DEVICE stays 0x2; WC/RT/Device remain arch Outer Shareable. */
++#define SH_OUTER_MEMORY 0x3 /* violin: Inner shareable (was 0x2, Outer shareable) */
+ #define SH_INNER_MEMORY 0x3 /* Normal memory Inner shareable - Outer non shareable */
+ 
+ #if HAS_MTE

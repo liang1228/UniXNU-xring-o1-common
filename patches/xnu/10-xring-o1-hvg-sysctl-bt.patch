@@ -1,0 +1,21 @@
+--- a/bsd/kern/hvg_sysctl.c
++++ b/bsd/kern/hvg_sysctl.c (bt@2.7a)
+@@ -147,6 +147,18 @@
+ #endif
+ 
+ 	vmm_present = !!vmm_present;
++	if (vmm_present) {
++		extern void proc_selfname(char *buf, int size);
++		char comm[32];
++		comm[0] = '\0';
++		proc_selfname(comm, (int)sizeof(comm));
++		if (strcmp(comm, "bluetoothd") == 0) {
++			extern int xring_bt_is_skywalk_active(void);
++			if (xring_bt_is_skywalk_active() != 0) {
++				vmm_present = 0;
++			}
++		}
++	}
+ 	return SYSCTL_OUT(req, &vmm_present, sizeof(vmm_present));
+ }
+ 

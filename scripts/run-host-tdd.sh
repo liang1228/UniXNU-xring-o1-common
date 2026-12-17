@@ -41,10 +41,10 @@ echo "=== 2. Wave 2 Audio v1.6 ==="
 run_c test_audio_v16 -I"${ROOT}/drivers/XringAudio" -I"${ROOT}/drivers/XringAudio/include" "${ROOT}/drivers/XringAudio/tests/test_audio_hw_v16.c" -lm
 run_fs_a64 audio_v16_fs -DKERNEL=1 -I"${ROOT}/drivers/XringAudio" -I"${ROOT}/drivers/XringAudio/include" "${ROOT}/drivers/XringAudio/tests/test_freestanding_v16.c"
 
-echo "=== 3. Wave 2 Bluetooth (MT6639 UART + connv3) ==="
+echo "=== 3. Wave 2/3 Bluetooth v2.7a (MT6639 UART + Skywalk + connv3) ==="
 run_c test_bt -I"${ROOT}/drivers/XringBt" "${ROOT}/drivers/XringBt/tests/test_xring_bt_core.c"
 
-echo "=== 4. Wave 2 Sensors + Backlight Fix ==="
+echo "=== 4. Wave 2/3 Sensors v2.4 + Backlight Fix ==="
 run_c test_sensors -I"${ROOT}/drivers/XringSensors" "${ROOT}/drivers/XringSensors/tests/test_xring_sensors.c"
 run_c test_backlight_fix -I"${ROOT}/drivers/XringSensors" "${ROOT}/drivers/XringSensors/tests/test_backlight_fix.c"
 
@@ -52,7 +52,7 @@ echo "=== 5. Wave 2 USB Host ==="
 run_c test_usbhost -I"${ROOT}/drivers/XringUsbHost" "${ROOT}/drivers/XringUsbHost/tests/test_xring_usbhost_core.c"
 run_fs_a64 usbhost_fs -I"${ROOT}/drivers/XringUsbHost" "${ROOT}/drivers/XringUsbHost/tests/check_usbhost_freestanding.c"
 
-echo "=== 6. Wave 2 VCodec + Media SMMUv3 ==="
+echo "=== 6. Wave 2/3 VCodec v2.6 + D5500 + Media SMMUv3 ==="
 run_c test_vcodec -I"${ROOT}/drivers/XringVcodec" "${ROOT}/drivers/XringVcodec/tests/test_xring_vcodec.c"
 run_fs_a64 vcodec_fs -I"${ROOT}/drivers/XringVcodec" "${ROOT}/drivers/XringVcodec/tests/check_vcodec_freestanding.c"
 
@@ -62,9 +62,14 @@ run_fs_a64 lowbat_fs -I"${ROOT}/drivers/XringPower" "${ROOT}/drivers/XringPower/
 run_c test_fc22 -I"${ROOT}/drivers/XringPower" -I"${ROOT}/drivers/XringBattery" "${ROOT}/drivers/XringPower/tests/test_xring_fastcharge_v22.c"
 run_fs_a64 fc22_fs -I"${ROOT}/drivers/XringPower" -I"${ROOT}/drivers/XringBattery" "${ROOT}/drivers/XringPower/tests/check_fc22_freestanding.c"
 
-echo "=== 8. Wave 2 Perf 120Hz v2.3 ==="
-run_c test_perf120 -I"${ROOT}/drivers/XringPerf/include" -I"${ROOT}/drivers/XringPerf/tests" "${ROOT}/drivers/XringPerf/tests/test_perf120_v23.c"
-run_fs_a64 perf120_fs -I"${ROOT}/drivers/XringPerf/include" "${ROOT}/drivers/XringPerf/tests/test_perf120_v23_freestanding.c"
+echo "=== 8. Wave 2/3 Perf 120Hz (v2.3 -> v2.7 PM v9.5 + Mali KMD v2.6b) ==="
+run_c test_perf120_v23 -I"${ROOT}/drivers/XringPerf/include" -I"${ROOT}/drivers/XringPerf/tests" "${ROOT}/drivers/XringPerf/tests/test_perf120_v23.c"
+run_c test_wave30_v24 -I"${ROOT}/drivers/XringPerf/include" "${ROOT}/drivers/XringPerf/tests/test_wave30_v24.c"
+run_c test_wave30b_v25 -I"${ROOT}/drivers/XringPerf/include" "${ROOT}/drivers/XringPerf/tests/test_wave30b_v25.c"
+run_c test_wave30d_v26a -I"${ROOT}/drivers/XringPerf/include" "${ROOT}/drivers/XringPerf/tests/test_wave30d_v26a.c"
+run_c test_wave30e_v26b -I"${ROOT}/drivers/XringPerf/include" "${ROOT}/drivers/XringPerf/tests/test_wave30e_v26b.c"
+run_c test_wave30h_v27 -I"${ROOT}/drivers/XringPerf/include" "${ROOT}/drivers/XringPerf/tests/test_wave30h_v27.c"
+run_fs_a64 perf120_v27_fs -I"${ROOT}/drivers/XringPerf/include" "${ROOT}/drivers/XringPerf/tests/test_wave30h_v27_freestanding.c"
 
 echo "=== 9. Wave 2 DWC3 CDC / File / Screen / Dual-CDC hotd ==="
 run_c test_dwc3_cdc -I"${ROOT}/drivers/XringDwc3" "${ROOT}/drivers/XringDwc3/tests/test_xring_dwc3_cdc_core.c"
@@ -82,5 +87,15 @@ run_c test_wifi_chan -I"${ROOT}/drivers/XringWifi" "${ROOT}/drivers/XringWifi/te
 run_c test_wifi_filt -I"${ROOT}/drivers/XringWifi" "${ROOT}/drivers/XringWifi/tests/test_wifi_filter_monitor_events.c"
 run_c test_wifi_rssi -I"${ROOT}/drivers/XringWifi" "${ROOT}/drivers/XringWifi/tests/test_wifi_rssi_bounds.c"
 run_c test_wifi_scan -I"${ROOT}/drivers/XringWifi" "${ROOT}/drivers/XringWifi/tests/test_wifi_scan_policy.c"
+
+echo "=== 11. Wave 3.0 XNU Kernel Patch Cores ==="
+run_c test_sh_inner -I"${ROOT}/patches/xnu/include" "${ROOT}/patches/xnu/tests/test_sh_inner_core.c"
+run_fs_a64 sh_inner_fs -I"${ROOT}/patches/xnu/include" "${ROOT}/patches/xnu/tests/test_sh_inner_freestanding.c"
+run_c test_xnu_perf -I"${ROOT}/patches/xnu/include" "${ROOT}/patches/xnu/tests/test_xnu_perf_core.c"
+run_fs_a64 xnu_perf_fs -I"${ROOT}/patches/xnu/include" "${ROOT}/patches/xnu/tests/test_xnu_perf_freestanding.c"
+run_c test_sched_x925 -I"${ROOT}/patches/xnu/include" "${ROOT}/patches/xnu/tests/test_sched_x925_core.c"
+run_fs_a64 sched_x925_fs -I"${ROOT}/patches/xnu/include" "${ROOT}/patches/xnu/tests/check_x925_freestanding.c"
+run_c test_cryptex_vfs -I"${ROOT}/patches/xnu/include" "${ROOT}/patches/xnu/tests/test_cryptex_vfs.c"
+run_c test_cryptex_sr -I"${ROOT}/patches/xnu/include" "${ROOT}/patches/xnu/tests/test_cryptex_sr.c"
 
 echo "[UniXNU-xring-o1-common] ALL HOST TDD + AARCH64 FREESTANDING CHECKS PASS"
